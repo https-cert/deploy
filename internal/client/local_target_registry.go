@@ -22,7 +22,7 @@ type localTarget struct {
 	// Test 测试目标连通性；targetRef 仅动态资源目标使用。
 	Test func(ctx context.Context, runtime *config.Runtime, targetRef string) error
 	// DeployURL 使用证书归档下载地址执行部署；无资源目标使用。
-	DeployURL func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error
+	DeployURL func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) (string, error)
 	// DeployMaterial 使用 PEM 材料执行动态资源部署；网站类目标使用。
 	DeployMaterial func(ctx context.Context, runtime *config.Runtime, targetRef, certificatePEM, privateKeyPEM string) error
 	// Discover 返回脱敏资源目录；ctx 需已附带 runtime；nil 表示不支持动态资源发现。
@@ -33,6 +33,17 @@ type localTarget struct {
 // localTargets 是全部本地部署目标的注册表；新增目标只需追加一条并保证 Test/Deploy 行为。
 var localTargets = buildLocalTargets()
 
+// fileDeployment 为只返回错误的旧部署入口提供默认的成功文案。
+func fileDeployment(deploy func(*deploys.CertDeployer, context.Context, string, string) error) func(context.Context, *deploys.CertDeployer, string, string) (string, error) {
+	return func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) (string, error) {
+		if err := deploy(deployer, ctx, domain, downloadURL); err != nil {
+			return "", err
+		}
+		return "证书部署成功", nil
+	}
+}
+
+// buildLocalTargets 注册各个本地部署目标的测试、资源发现与执行入口。
 func buildLocalTargets() []localTarget {
 	none := deployPB.DeploymentTargetMode_DEPLOYMENT_TARGET_MODE_NONE
 	required := deployPB.DeploymentTargetMode_DEPLOYMENT_TARGET_MODE_REQUIRED
@@ -47,8 +58,8 @@ func buildLocalTargets() []localTarget {
 			TargetMode:     none,
 			DomainPolicy:   noDomain,
 			Test:           testAlwaysOK,
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToNginx(ctx, domain, downloadURL)
+			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) (string, error) {
+				return deployer.DeployNginxWithResult(ctx, domain, downloadURL)
 			},
 		},
 		{
@@ -61,18 +72,14 @@ func buildLocalTargets() []localTarget {
 				}
 				return deploys.TestCaddyConnectionWithContext(ctx, runtime.Config.SSL.Caddy.Path, runtime.Config.SSL.Caddy.Config)
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToCaddy(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateToCaddy),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_APACHE_CERT,
 			TargetMode:     none,
 			DomainPolicy:   noDomain,
 			Test:           testAlwaysOK,
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToApache(ctx, domain, downloadURL)
-			},
+			DeployURL:      fileDeployment((*deploys.CertDeployer).DeployCertificateToApache),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_RUSTFS_CERT,
@@ -82,9 +89,7 @@ func buildLocalTargets() []localTarget {
 				ctx = deploys.WithRuntime(ctx, runtime)
 				return testRustFSConnection(ctx)
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToRustFS(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateToRustFS),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_FEINIU_CERT,
@@ -94,9 +99,7 @@ func buildLocalTargets() []localTarget {
 				ctx = deploys.WithRuntime(ctx, runtime)
 				return testFeiNiuConnection(ctx)
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToFeiNiu(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateToFeiNiu),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_1PANEL_CERT,
@@ -105,27 +108,21 @@ func buildLocalTargets() []localTarget {
 			Test: func(ctx context.Context, runtime *config.Runtime, _ string) error {
 				return testOnePanelConnection(deploys.WithRuntime(ctx, runtime))
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateTo1Panel(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateTo1Panel),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_OPENVPN_AS_CERT,
 			TargetMode:     none,
 			DomainPolicy:   noDomain,
 			Test:           testAlwaysOK,
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToOpenVPNAS(ctx, domain, downloadURL)
-			},
+			DeployURL:      fileDeployment((*deploys.CertDeployer).DeployCertificateToOpenVPNAS),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_UPLOAD_ONLY_CERT,
 			TargetMode:     none,
 			DomainPolicy:   noDomain,
 			Test:           testAlwaysOK,
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToUploadOnly(ctx, domain, downloadURL)
-			},
+			DeployURL:      fileDeployment((*deploys.CertDeployer).DeployCertificateToUploadOnly),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_SAFELINE_CERT,
@@ -134,9 +131,7 @@ func buildLocalTargets() []localTarget {
 			Test: func(ctx context.Context, runtime *config.Runtime, _ string) error {
 				return testSafeLineConnection(deploys.WithRuntime(ctx, runtime))
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToSafeLine(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateToSafeLine),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_BT_PANEL_CERT,
@@ -145,9 +140,7 @@ func buildLocalTargets() []localTarget {
 			Test: func(ctx context.Context, runtime *config.Runtime, _ string) error {
 				return testBTPanelCertificateConnection(deploys.WithRuntime(ctx, runtime))
 			},
-			DeployURL: func(ctx context.Context, deployer *deploys.CertDeployer, domain, downloadURL string) error {
-				return deployer.DeployCertificateToBTPanelCertificateStoreFromURL(ctx, domain, downloadURL)
-			},
+			DeployURL: fileDeployment((*deploys.CertDeployer).DeployCertificateToBTPanelCertificateStoreFromURL),
 		},
 		{
 			DeploymentType: deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_1PANEL_WEBSITE_CERT,
@@ -275,19 +268,20 @@ func localWebsiteResource(targetRef, label, domain string, domains []string, pro
 
 // runLocalTargetDeployURL 通过注册表执行一次 URL 型本地部署。
 // 失败时保留原始 error：FailureKind 应归为 LOCAL_PUBLISH，而不是包成 DeploymentError 变成 PROVIDER。
-func runLocalTargetDeployURL(ctx context.Context, deployer *deploys.CertDeployer, deploymentType deployPB.DeploymentType, domain, downloadURL string) error {
+func runLocalTargetDeployURL(ctx context.Context, deployer *deploys.CertDeployer, deploymentType deployPB.DeploymentType, domain, downloadURL string) (string, error) {
 	target, ok := findLocalTarget(deploymentType)
 	if !ok || target.DeployURL == nil {
-		return fmt.Errorf("不支持的部署类型: %s", deploymentType.String())
+		return "", fmt.Errorf("不支持的部署类型: %s", deploymentType.String())
 	}
 	if domain == "" {
-		return fmt.Errorf("域名不能为空")
+		return "", fmt.Errorf("域名不能为空")
 	}
-	if err := target.DeployURL(ctx, deployer, domain, downloadURL); err != nil {
+	message, err := target.DeployURL(ctx, deployer, domain, downloadURL)
+	if err != nil {
 		logger.ErrorLocal("本地部署失败", "error", err, "deploymentType", deploymentType.String(), "domain", domain)
-		return err
+		return "", err
 	}
-	return nil
+	return message, nil
 }
 
 // runLocalTargetDeployMaterial 通过注册表执行一次 PEM 材料型本地资源部署。

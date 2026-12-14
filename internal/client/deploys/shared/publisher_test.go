@@ -1,9 +1,11 @@
 package shared
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -111,5 +113,50 @@ func assertPublisherContent(t *testing.T, directory, want string) {
 	}
 	if string(content) != want {
 		t.Fatalf("published content = %q, want %q", content, want)
+	}
+}
+
+// TestPublisherRecoveryAfterCancel 验证服务恢复发生在旧目录恢复后，且同时保留原取消原因和恢复错误。
+func TestPublisherRecoveryAfterCancel(t *testing.T) {
+	base := t.TempDir()
+	src := writePublisherFixture(t, base, "src", "new")
+	dst := writePublisherFixture(t, base, "dst", "old")
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	called := false
+	err := PublishDirectoryWithHooks(ctx, src, dst, PublishHooks{Validate: func() error {
+		assertPublisherContent(t, dst, "new")
+		cancel()
+		return nil
+	}, Recover: func(hasOld bool) error {
+		called = true
+		if !hasOld {
+			t.Fatal("丢失旧目录状态")
+		}
+		assertPublisherContent(t, dst, "old")
+		return errors.New("恢复检查异常")
+	}})
+	if !called || !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "恢复检查异常") {
+		t.Fatalf("恢复结果异常: %v", err)
+	}
+}
+
+// TestPublishPendingBackup 确认没有运行态证据时保留备份，下次正常发布再清理。
+func TestPublishPendingBackup(t *testing.T) {
+	base := t.TempDir()
+	src := writePublisherFixture(t, base, "first", "pending")
+	dst := writePublisherFixture(t, base, "target", "old")
+	if err := PublishDirectoryWithHooks(t.Context(), src, dst, PublishHooks{KeepBackup: func() bool { return true }}); err != nil {
+		t.Fatal(err)
+	}
+	assertPublisherContent(t, dst, "pending")
+	assertPublisherContent(t, dst+".bak", "old")
+	next := writePublisherFixture(t, base, "next", "confirmed")
+	if err := PublishDirectoryWithRollbackContext(t.Context(), next, dst); err != nil {
+		t.Fatal(err)
+	}
+	assertPublisherContent(t, dst, "confirmed")
+	if _, err := os.Stat(dst + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("正常发布后备份未清理")
 	}
 }

@@ -358,14 +358,14 @@ func TestDeploymentExecutorRoutes(t *testing.T) {
 		deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_BT_PANEL_CERT,
 		deployPB.DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_SAFELINE_CERT,
 	} {
-		if err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_ANSSL_CLI, deploymentType, "", "", "", "", ""); err == nil {
+		if _, err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_ANSSL_CLI, deploymentType, "", "", "", "", ""); err == nil {
 			t.Fatalf("空域名本地部署应被拒绝: %s", deploymentType)
 		}
 	}
-	if err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_ALIYUN, deployPB.DeploymentType_DEPLOYMENT_TYPE_CDN, "domain", "", "", "", ""); err == nil {
+	if _, err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_ALIYUN, deployPB.DeploymentType_DEPLOYMENT_TYPE_CDN, "domain", "", "", "", ""); err == nil {
 		t.Fatal("云 provider 非上传类型应被拒绝")
 	}
-	if err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_UNSPECIFIED, deployPB.DeploymentType_DEPLOYMENT_TYPE_UPLOAD_CERT, "domain", "", "", "", ""); err == nil {
+	if _, err := executor.executeNonResourceDeployment(context.Background(), deployPB.Provider_PROVIDER_UNSPECIFIED, deployPB.DeploymentType_DEPLOYMENT_TYPE_UPLOAD_CERT, "domain", "", "", "", ""); err == nil {
 		t.Fatal("未知 provider 应被拒绝")
 	}
 }

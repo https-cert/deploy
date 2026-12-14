@@ -54,11 +54,11 @@ func ValidateSystemRequirements() error {
 		return nil
 	}
 
-	// 检查是否有权限执行nginx命令
+	// 仅验证命令可执行。未运行的 Nginx 执行 -t 可能创建空 PID 文件。
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(ctx, "nginx", "-t")
+	cmd := exec.CommandContext(ctx, "nginx", "-v")
 	if err := cmd.Run(); err != nil {
 		logger.Warn("无法执行nginx命令，请检查权限", "error", err)
 		return nil

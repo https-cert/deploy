@@ -61,8 +61,9 @@ func TestProviderClientExposesConnectionWithoutUploader(t *testing.T) {
 	}
 }
 
+// TestRunLocalTargetDeployURLKeepsLocalPublishFailureKind 验证本地发布错误仍保留原分类。
 func TestRunLocalTargetDeployURLKeepsLocalPublishFailureKind(t *testing.T) {
-	err := runLocalTargetDeployURL(context.Background(), deploys.NewCertDeployer(deploys.Options{
+	_, err := runLocalTargetDeployURL(context.Background(), deploys.NewCertDeployer(deploys.Options{
 		DownloadFunc: func(context.Context, string, string) error {
 			return errors.New("download boom")
 		},

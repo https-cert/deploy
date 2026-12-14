@@ -94,6 +94,18 @@ func publishDirectoryWithRollback(sourceDir, targetDir string, afterPublish func
 
 // publishDirectoryWithRollbackContext 将新目录发布到目标路径，并支持在发布后的校验失败时回滚。
 func publishDirectoryWithRollbackContext(ctx context.Context, sourceDir, targetDir string, afterPublish func() error) error {
+	return PublishDirectoryWithHooks(ctx, sourceDir, targetDir, PublishHooks{Validate: afterPublish})
+}
+
+// PublishHooks 描述原子发布期间的服务操作。所有回调都在同一把目录锁内运行。
+type PublishHooks struct {
+	Validate   func() error     // Validate 检查新目录及服务状态，失败时回滚文件。
+	Recover    func(bool) error // Recover 在文件回滚成功后恢复服务，参数标识是否恢复了旧目录。
+	KeepBackup func() bool      // KeepBackup 仅在结果仍待确认时保留上一份备份，直到下次发布。
+}
+
+// PublishDirectoryWithHooks 在同一把目录锁内执行校验和回滚后的服务恢复。
+func PublishDirectoryWithHooks(ctx context.Context, sourceDir, targetDir string, hooks PublishHooks) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -155,37 +167,35 @@ func publishDirectoryWithRollbackContext(ctx context.Context, sourceDir, targetD
 		return fmt.Errorf("检查目标目录失败: %w", err)
 	}
 
-	if err := os.Rename(stagingDir, targetDir); err != nil {
+	// 取消也可能发生在服务已经切换配置之后，所有回滚路径必须执行相同的恢复逻辑。
+	rollback := func(cause error) error {
 		if rollbackErr := rollbackPublishedDirectory(targetDir, backupDir, hasOld); rollbackErr != nil {
-			return fmt.Errorf("发布新目录失败: %w，回滚失败: %v", err, rollbackErr)
+			return fmt.Errorf("%w，目录回滚失败: %v", cause, rollbackErr)
 		}
-		return fmt.Errorf("发布新目录失败: %w", err)
-	}
-	if err := ctx.Err(); err != nil {
-		rollbackErr := rollbackPublishedDirectory(targetDir, backupDir, hasOld)
-		if rollbackErr != nil {
-			return fmt.Errorf("发布被取消: %w，回滚失败: %v", err, rollbackErr)
-		}
-		return err
-	}
-
-	if afterPublish != nil {
-		if err := afterPublish(); err != nil {
-			if rollbackErr := rollbackPublishedDirectory(targetDir, backupDir, hasOld); rollbackErr != nil {
-				return fmt.Errorf("发布后校验失败: %w，回滚失败: %v", err, rollbackErr)
+		if hooks.Recover != nil {
+			if err := hooks.Recover(hasOld); err != nil {
+				return fmt.Errorf("%w，目录已回滚，服务恢复检查失败: %v", cause, err)
 			}
-			return fmt.Errorf("发布后校验失败: %w", err)
+		}
+		return cause
+	}
+	if err := os.Rename(stagingDir, targetDir); err != nil {
+		return rollback(fmt.Errorf("发布新目录失败: %w", err))
+	}
+	if err := ctx.Err(); err != nil {
+		return rollback(err)
+	}
+
+	if hooks.Validate != nil {
+		if err := hooks.Validate(); err != nil {
+			return rollback(fmt.Errorf("发布后校验失败: %w", err))
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		rollbackErr := rollbackPublishedDirectory(targetDir, backupDir, hasOld)
-		if rollbackErr != nil {
-			return fmt.Errorf("发布被取消: %w，回滚失败: %v", err, rollbackErr)
-		}
-		return err
+		return rollback(err)
 	}
 
-	if hasOld {
+	if hasOld && (hooks.KeepBackup == nil || !hooks.KeepBackup()) {
 		if err := os.RemoveAll(backupDir); err != nil {
 			logger.Warn("删除旧证书备份目录失败", "path", backupDir, "error", err)
 		}

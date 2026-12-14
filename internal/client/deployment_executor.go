@@ -37,13 +37,13 @@ func (be *DeploymentExecutor) newCertDeployer() *deploys.CertDeployer {
 }
 
 // executeNonResourceDeployment 执行不需要动态 targetRef 的 v2 部署类型。
-func (be *DeploymentExecutor) executeNonResourceDeployment(ctx context.Context, provider deployPB.Provider, deploymentType deployPB.DeploymentType, domain, downloadURL, remark, cert, key string) error {
+func (be *DeploymentExecutor) executeNonResourceDeployment(ctx context.Context, provider deployPB.Provider, deploymentType deployPB.DeploymentType, domain, downloadURL, remark, cert, key string) (string, error) {
 	if provider == deployPB.Provider_PROVIDER_ANSSL_CLI {
 		if target, ok := findLocalTarget(deploymentType); ok && target.DeployURL != nil {
 			return runLocalTargetDeployURL(ctx, be.newCertDeployer(), deploymentType, domain, downloadURL)
 		}
 		logger.Warn("不支持的部署类型", "deploymentType", deploymentType)
-		return providers.NewDeploymentError(fmt.Sprintf("不支持的部署类型: %s", deploymentType.String()), false, "", nil)
+		return "", providers.NewDeploymentError(fmt.Sprintf("不支持的部署类型: %s", deploymentType.String()), false, "", nil)
 	}
 
 	switch provider {
@@ -56,13 +56,16 @@ func (be *DeploymentExecutor) executeNonResourceDeployment(ctx context.Context, 
 		deployPB.Provider_PROVIDER_VOLCENGINE,
 		deployPB.Provider_PROVIDER_HUAWEI_CLOUD:
 		if deploymentType != deployPB.DeploymentType_DEPLOYMENT_TYPE_UPLOAD_CERT {
-			return providers.NewDeploymentError(fmt.Sprintf("provider %s 不支持部署类型 %s", provider.String(), deploymentType.String()), false, "", nil)
+			return "", providers.NewDeploymentError(fmt.Sprintf("provider %s 不支持部署类型 %s", provider.String(), deploymentType.String()), false, "", nil)
 		}
-		return be.handleCertificateProvider(ctx, provider, domain, remark, cert, key)
+		if err := be.handleCertificateProvider(ctx, provider, domain, remark, cert, key); err != nil {
+			return "", err
+		}
+		return "证书部署成功", nil
 
 	default:
 		logger.Warn("不支持的部署平台", "provider", provider.String())
-		return providers.NewDeploymentError(fmt.Sprintf("不支持的部署平台: %s", provider.String()), false, "", nil)
+		return "", providers.NewDeploymentError(fmt.Sprintf("不支持的部署平台: %s", provider.String()), false, "", nil)
 	}
 }
 

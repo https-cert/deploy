@@ -86,7 +86,12 @@ func runDoctor(options *doctorOptions) error {
 	results = append(results, checkDeployDir("Nginx 证书目录", cfg.SSL.NginxPath))
 	results = append(results, checkDeployDir("Apache 证书目录", cfg.SSL.ApachePath))
 	results = append(results, checkRustFSTarget(cfg.SSL.RustFS))
-	results = append(results, checkCommand("Nginx 命令", "nginx", "-t"))
+	// 诊断命令不能通过 -t 在尚未启动的实例上创建 PID 文件。
+	nginxBinary := cfg.SSL.Nginx.Binary
+	if nginxBinary == "" {
+		nginxBinary = "nginx"
+	}
+	results = append(results, checkCommand("Nginx 命令", nginxBinary, "-v"))
 	results = append(results, checkApacheCommand())
 	results = append(results, checkProviderConfigs(cfg)...)
 
@@ -244,7 +249,9 @@ func checkCommand(name, command string, args ...string) doctorResult {
 		return okDoctor(name, fmt.Sprintf("已找到 %s", path))
 	}
 
-	cmd := exec.Command(path, args...)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, path, args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		return failDoctor(name, fmt.Sprintf("%s %s 失败: %v\n%s", command, strings.Join(args, " "), err, strings.TrimSpace(string(output))))

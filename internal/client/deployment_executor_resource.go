@@ -69,7 +69,7 @@ func (be *DeploymentExecutor) Execute(ctx context.Context, request DeploymentExe
 		return providers.DeploymentResult{}, providers.NewDeploymentError("部署请求缺少明确执行类型", false, "", nil)
 	}
 	if !dynamic {
-		if err := be.executeNonResourceDeployment(
+		message, err := be.executeNonResourceDeployment(
 			operationCtx,
 			request.Provider,
 			request.DeploymentType,
@@ -78,10 +78,11 @@ func (be *DeploymentExecutor) Execute(ctx context.Context, request DeploymentExe
 			request.Remark,
 			request.CertificatePEM,
 			request.PrivateKeyPEM,
-		); err != nil {
+		)
+		if err != nil {
 			return providers.DeploymentResult{}, classifyDeploymentContextError(err, operationCtx)
 		}
-		return providers.DeploymentResult{Message: "证书部署成功"}, nil
+		return providers.DeploymentResult{Message: message}, nil
 	}
 
 	result, err := be.executeDeploymentResource(operationCtx, request)

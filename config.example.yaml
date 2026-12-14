@@ -9,9 +9,19 @@ server:
   port: 19000
 
 ssl:
-  # 可选。Nginx 证书目录，配置后会自动部署证书并执行 nginx -t / nginx reload。
-  # 留空则不部署到 Nginx。
+  # 可选。留空则不部署到 Nginx。首次部署后在站点 server 中引入生成的 SSL 片段。
+  # 示例：include /etc/nginx/ssl/_.example.com/_.example.com.ssl.conf;
   nginxPath: ""
+  # 以下选项均可省略。未启动或未引用时仅保存文件，客户端不会启动或重启服务。
+  # nginx:
+  #   binary: ""             # 默认从 PATH 查找 nginx，也可填写程序绝对路径。
+  #   config: ""             # 与实例启动参数 -c 一致的主配置绝对路径。
+  #   prefix: ""             # 与实例启动参数 -p 一致的前缀目录绝对路径。
+  #   pidFile: ""            # 默认读取主配置或编译参数。特殊实例可显式指定实际 PID 文件。
+  #   deployOnly: false      # true 仅保存文件，手动控制生效时间。
+  #   minimalConfig: false   # true 会覆盖现有片段，仅保留证书和私钥引用。迁移前先备份 TLS 策略。
+  #   verifyAddress: ""      # 例 127.0.0.1:443。启用后指纹不符或握手持续失败会触发回滚。
+  #   verifyServerName: ""   # 泛域名证书填写具体 SNI，例如 www.example.com。普通域名自动使用部署域名。
   # 可选。Apache 证书目录，配置后会自动部署证书并执行 Apache 配置测试 / graceful reload。
   # 留空则不部署到 Apache。
   apachePath: ""

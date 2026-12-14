@@ -81,28 +81,29 @@ func (cd *CertDeployer) DeployToNginx(sourceDir, nginxPath, folderName, safeDoma
 	return nginx.Deploy(sourceDir, nginxPath, folderName, safeDomain)
 }
 
-// DeployCertificateToNginx 下载证书并仅部署到 Nginx。
+// DeployCertificateToNginx 保留仅检查本地部署错误的调用入口。
 func (cd *CertDeployer) DeployCertificateToNginx(ctx context.Context, domain, downloadURL string) error {
+	_, err := cd.DeployNginxWithResult(ctx, domain, downloadURL)
+	return err
+}
+
+// DeployNginxWithResult 将证书的实际生效状态传给 v2 执行器，避免统一成功文案覆盖待确认状态。
+func (cd *CertDeployer) DeployNginxWithResult(ctx context.Context, domain, downloadURL string) (string, error) {
 	sslConfig := cd.ssl()
-	if sslConfig == nil {
-		return fmt.Errorf("SSL 配置未初始化")
-	}
-	if sslConfig.NginxPath == "" {
-		return fmt.Errorf("未配置 Nginx SSL 目录 (ssl.nginxPath)")
+	if sslConfig == nil || sslConfig.NginxPath == "" {
+		return "", fmt.Errorf("未配置 Nginx SSL 目录 (ssl.nginxPath)")
 	}
 	canonicalDomain, safeDomain, extractDir, cleanup, err := cd.prepareCertificateArchive(ctx, domain, downloadURL)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer cleanup()
-	if err := nginx.DeployAndReloadWithContext(ctx, extractDir, sslConfig.NginxPath, safeDomain, safeDomain); err != nil {
-		return fmt.Errorf("部署到Nginx失败: %w", err)
+	outcome, err := nginx.Publish(ctx, extractDir, sslConfig.NginxPath, safeDomain, safeDomain, sslConfig.Nginx)
+	if err != nil {
+		return "", fmt.Errorf("部署到Nginx失败: %w", err)
 	}
-	if !nginx.IsNginxAvailable() {
-		logger.Info("nginx未安装或不在PATH中，跳过nginx相关操作")
-	}
-	logger.Info("Nginx证书部署完成", "domain", canonicalDomain)
-	return nil
+	logger.Info(outcome.Description(), "domain", canonicalDomain)
+	return string(outcome), nil
 }
 
 // IsCaddyAvailable 返回本机是否可以找到 caddy 命令。

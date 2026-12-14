@@ -60,6 +60,7 @@ type (
 	// DeployConfig 本地证书部署目标配置
 	DeployConfig struct {
 		NginxPath  string          `yaml:"nginxPath"`  // NginxPath 是 Nginx SSL 证书目录
+		Nginx      NginxConfig     `yaml:"nginx"`      // Nginx 是可选的实例定位、发布和生效验证设置。
 		ApachePath string          `yaml:"apachePath"` // ApachePath 是 Apache SSL 证书目录
 		Caddy      *CaddyConfig    `yaml:"caddy"`      // Caddy 是 Caddy 证书目录和 Caddyfile 配置
 		RustFSPath string          `yaml:"rustFSPath"` // RustFSPath 兼容旧版 RustFS 本机目录配置
@@ -220,6 +221,9 @@ func validateConfig(configuration *Configuration) error {
 	// 处理 SSL 配置
 	if configuration.SSL == nil {
 		configuration.SSL = &DeployConfig{}
+	}
+	if err := validateNginxConfig(configuration.SSL.Nginx); err != nil {
+		return err
 	}
 	if err := validateRustFSConfig(configuration.SSL); err != nil {
 		return err
