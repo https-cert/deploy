@@ -43,25 +43,31 @@ jobs:
       # - push tag：使用该 tag
       - name: Get version
         id: version
+        env:
+          INPUT_VER: ${{ inputs.version }}
         run: |
           set -e
           git fetch --tags --force --prune
 
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            INPUT_VER="${{ github.event.inputs.version }}"
             if [ -n "$INPUT_VER" ]; then
               NEW_VER="$INPUT_VER"
             else
-              LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
+              LAST_TAG=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo "v0.0.0")
               ver="${LAST_TAG#v}"
               IFS='.' read -r MAJ MIN PAT <<< "$ver"
               : "${MAJ:=0}" ; : "${MIN:=0}" ; : "${PAT:=0}"
               NEW_VER="v${MAJ}.${MIN}.$((PAT+1))"
             fi
-            echo "VERSION=$NEW_VER" >> $GITHUB_OUTPUT
           else
-            echo "VERSION=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+            NEW_VER="${GITHUB_REF#refs/tags/}"
           fi
+          # CLI 手动发布也必须限定 v*，避免误用桌面版 native-v* 标签。
+          if [[ ! "$NEW_VER" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$ ]]; then
+            echo 'Expected a CLI version such as v1.2.3' >&2
+            exit 1
+          fi
+          echo "VERSION=$NEW_VER" >> "$GITHUB_OUTPUT"
 
       - name: Create and push tag (manual dispatch only)
         if: github.event_name == 'workflow_dispatch'
@@ -151,51 +157,28 @@ jobs:
           echo "Archive created:"
           ls -lh anssl-all-platforms.tar.gz
 
-      # 生成详细的更新日志
+      # CLI 发布只比较 CLI 标签，不把桌面版标签当作上一版。
       - name: Generate changelog
-        id: changelog
+        env:
+          CURRENT_TAG: ${{ steps.version.outputs.VERSION }}
         run: |
-          set -e
-
-          # 获取上一个 tag
-          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          CURRENT_TAG="${{ steps.version.outputs.VERSION }}"
-
-          echo "Generating changelog from ${PREVIOUS_TAG} to ${CURRENT_TAG}..."
-
-          # 创建 changelog 文件
-          CHANGELOG_FILE="release/CHANGELOG.md"
-
-          echo "## 📝 更新内容" > $CHANGELOG_FILE
-          echo "" >> $CHANGELOG_FILE
-
-          if [ -z "$PREVIOUS_TAG" ]; then
-            # 首次发布，列出所有提交
-            git log --pretty=format:"- %s ([%h](https://github.com/${{ github.repository }}/commit/%H))" >> $CHANGELOG_FILE
-          else
-            # 列出自上个版本以来的所有提交
-            git log ${PREVIOUS_TAG}..HEAD --pretty=format:"- %s ([%h](https://github.com/${{ github.repository }}/commit/%H))" >> $CHANGELOG_FILE
-          fi
-
-          echo "" >> $CHANGELOG_FILE
-          echo "" >> $CHANGELOG_FILE
-          echo "---" >> $CHANGELOG_FILE
-          echo "" >> $CHANGELOG_FILE
-
-          if [ -z "$PREVIOUS_TAG" ]; then
-            echo "**初始版本发布**" >> $CHANGELOG_FILE
-          else
-            echo "**完整更新日志**: https://github.com/${{ github.repository }}/compare/${PREVIOUS_TAG}...${CURRENT_TAG}" >> $CHANGELOG_FILE
-          fi
-
-          # 输出到控制台查看
-          echo "Generated changelog:"
-          cat $CHANGELOG_FILE
-
-          # 将 changelog 内容保存到环境变量（用于 release body）
-          echo "CHANGELOG_CONTENT<<EOF" >> $GITHUB_OUTPUT
-          cat $CHANGELOG_FILE >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
+          previous=$(git describe --tags --match 'v[0-9]*' --abbrev=0 HEAD^ 2>/dev/null || true)
+          repo="https://github.com/$GITHUB_REPOSITORY"
+          {
+            echo "## 📝 更新内容"
+            echo
+            git log --pretty=format:"- %s ([%h]($repo/commit/%H))" "${previous:+$previous..}HEAD"
+            echo
+            echo
+            echo "---"
+            echo
+            if [[ -n "$previous" ]]; then
+              echo "**完整更新日志**: $repo/compare/$previous...$CURRENT_TAG"
+            else
+              echo "**初始版本发布**"
+            fi
+          } > release/CHANGELOG.md
+          cat release/CHANGELOG.md
 
       - name: Upload release artifacts (for job debug/download)
         uses: actions/upload-artifact@v7.0.2
@@ -208,7 +191,7 @@ jobs:
         uses: softprops/action-gh-release@v3.0.3
         if: github.event_name == 'push'
         with:
-          body: ${{ steps.changelog.outputs.CHANGELOG_CONTENT }}
+          body_path: release/CHANGELOG.md
           files: |
             release/anssl-darwin-amd64.tar.gz
             release/anssl-darwin-arm64.tar.gz
@@ -228,7 +211,7 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.VERSION }}
           name: Release ${{ steps.version.outputs.VERSION }}
-          body: ${{ steps.changelog.outputs.CHANGELOG_CONTENT }}
+          body_path: release/CHANGELOG.md
           files: |
             release/anssl-darwin-amd64.tar.gz
             release/anssl-darwin-arm64.tar.gz

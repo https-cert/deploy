@@ -1,0 +1,31 @@
+# 本机发布助手、辅助脚本、编辑器技能和用于同级仓库的接入补丁
+/release.sh
+/scripts/
+/.agents/
+/integration/
+
+# MyGo 构建目录、单独编译的程序和运行日志。保留 cmd/dist 源码。
+/build/
+/dist
+/native
+/anssl-native
+/ANSSL
+/ANSSL.app/
+/.mygo/
+mygo_windows_*.syso
+*.log
+
+# 手动拷到模块根目录的安装包和更新归档
+/ANSSL-*-windows-*.zip
+/anssl-native-*.dmg
+/anssl-native-*.tar.gz
+/anssl-native-*.rpm
+/anssl-native_*.deb
+
+# 签名文件由根目录规则排除，以下是本地调试的证书与私钥。
+*.key
+*.crt
+*.cer
+*.der
+*.csr
+*.pem

@@ -1,0 +1,253 @@
+package desktop
+
+import (
+	"fmt"
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/https-cert/deploy/native/internal/agent"
+)
+
+// adminButton 始终通过明确点击请求系统授权，普通查看和登录启动都不自动提权。
+func (a *app) adminButton() {
+	ui.PrimaryButton("以管理员身份重启").Style(control).Disabled(a.busy).OnClick(func() {
+		if a.restart != nil {
+			a.restart()
+		}
+	})
+}
+
+// settingSection 用标题和分隔线组织设置，不在每个选项周围重复绘制卡片。
+func settingSection(icon *ui.SVG, title string, body func()) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(13), s.PaddingBottom(20), ruleLine).Children(func() {
+		ui.Row().Style(row, s.Gap(8)).Children(func() {
+			ui.Icon(icon).Style(s.FontSize(18), s.TextColor(accent))
+			ui.Text(title).Style(bold, s.FontSize(16))
+		})
+		body()
+	})
+}
+
+// settingRow 保证双行说明不会挤压右侧操作。
+func settingRow(title, hint string, action func()) {
+	ui.Row().Style(row, s.Gap(18)).Children(func() {
+		ui.Column().Style(stretch, s.Gap(5)).Children(func() {
+			ui.Text(title).Style(s.FontSize(14), s.FontWeight(s.Medium))
+			ui.Text(hint).Style(muted, s.Width(s.Fill), s.LineHeight(1.45))
+		})
+		if action != nil {
+			action()
+		}
+	})
+}
+
+// submitKey 仅在验证成功后覆盖配置。更换密钥需单独确认清除本机许可的影响。
+func (a *app) submitKey() {
+	key := strings.TrimSpace(a.key.Peek())
+	if key == "" || a.busy.Peek() || a.pending.Peek() != nil || a.files.running.Peek() {
+		return
+	}
+	r := agent.Request{Action: "connect", Key: key}
+	a.key.Set("")
+	if snap := a.state.Peek(); snap.ID != "" {
+		count := 0
+		for _, rec := range snap.Installed {
+			if rec.CertKey != "" {
+				count++
+			}
+		}
+		if snap.Directory != "" {
+			a.ask("验证并更换", fmt.Sprintf("更换密钥会清除本机的 %d 条目录规则和 %d 条云端安装记录。已安装文件、部署链接和手动导入记录保留。", len(snap.FileRules), count), r)
+			return
+		}
+		a.ask("验证并更换", fmt.Sprintf("使用不同的密钥将清除本机的 %d 项授权和 %d 条云端证书安装记录。已安装证书、手动导入记录、IIS 绑定和云端规则会保留。验证失败时仍使用原配置。", len(snap.Allowed), count), r)
+		return
+	}
+	a.submit(r)
+}
+
+// keyForm 不回显已保存密钥。Enter 与按钮使用同样的非空检查和确认流程。
+func (a *app) keyForm(configured bool) {
+	ui.Column().Style(s.Width(s.Fill), s.Gap(11), s.Padding(17), s.Background(soft), s.Radius(10)).Children(func() {
+		ui.Row().Style(row).Children(func() {
+			ui.Text("Access Key 密钥").Style(bold, stretch, s.FontSize(14))
+			toolButton("打开开放平台", externalIcon, flat, func() { ui.Current().OpenURL("https://anssl.cn/open-platform") })
+		})
+		ui.Row().Style(row).Children(func() {
+			ui.TextInput(a.key).Password(true).Placeholder("粘贴 ANSSL 开放平台密钥").OnSubmit(a.submitKey).Label("Access Key").Style(stretch, field)
+			if configured {
+				ui.Button("取消").Style(control).Disabled(a.busy).OnClick(func() { a.editing.Set(false); a.key.Set("") })
+			}
+			label := "验证并保存"
+			if a.state.Peek().Temporary {
+				label = "验证并连接"
+			}
+			ui.PrimaryButton(label).Style(control).Disabled(func() bool { return a.busy.Get() || a.files.running.Get() || strings.TrimSpace(a.key.Get()) == "" }).OnClick(a.submitKey)
+		})
+		ui.Show(a.files.running, func() {
+			ui.Text("证书处理完成后即可验证密钥。").Style(caption)
+		})
+		note := "仅当前 Windows 账号可读取加密保存的密钥。验证后会自动加载云端证书。"
+		if configured {
+			note = "更换密钥会清除本机授权和云端证书安装记录，保留已安装的证书。"
+		}
+		if snap := a.state.Peek(); snap.Directory != "" {
+			note = "由当前用户的系统密钥服务保护，证书文件保存在专用目录。"
+			if snap.Temporary {
+				note = "系统密钥服务不可用，凭据与规则仅本次运行有效。"
+			}
+		}
+		ui.Text(note).Style(caption, s.Width(s.Fill))
+	})
+}
+
+// settings 独立显示 OpenAPI、部署通道和系统权限；联网失败不能清除已保存的凭据。
+func (a *app) settings() {
+	ui.ScrollView().Style(fillBody).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(21), s.Padding(3, 10, 10, 0)).Children(func() {
+			a.updateSettings()
+			ui.Show(func() bool { snap := a.state.Get(); return snap.Temporary && snap.ID != "" }, func() {
+				ui.Text("系统密钥服务不可用。凭据和本机规则仅保留到退出，已部署的证书文件仍会保留。").Style(muted, s.TextColor(amber), s.Width(s.Fill))
+			})
+			settingSection(keyIcon, "开放平台", func() {
+				ui.Show(func() bool { return a.state.Get().ID != "" }, func() {
+					ui.Dynamic(func() {
+						snap := a.state.Get()
+						text, color := "密钥已保存", positive
+						if snap.Temporary {
+							text = "密钥已验证"
+						}
+						if snap.CertError != "" {
+							text, color = "证书读取失败", amber
+						} else if !a.updated.Get().IsZero() {
+							text = "OpenAPI 已连接"
+						}
+						if snap.Temporary {
+							text += " · 仅本次会话"
+						}
+						ui.Row().Style(row).Children(func() {
+							dot(color)
+							ui.Text(text).Style(s.TextColor(color), s.FontWeight(s.Medium), stretch)
+							ui.Show(func() bool { return !a.editing.Get() }, func() {
+								ui.Button("更换密钥").Style(control).Disabled(a.busy).OnClick(func() { a.editing.Set(true) })
+							})
+						})
+						if snap.Directory == "" {
+							metadata("设备 ID", snap.ID, true)
+						}
+					})
+					ui.Show(a.editing, func() { a.keyForm(true) })
+				}, func() { a.keyForm(false) })
+			})
+			ui.Show(func() bool { return a.state.Get().ID != "" }, func() {
+				settingSection(syncIcon, "连接与同步", func() {
+					if a.state.Peek().Directory != "" {
+						settingRow("定时刷新", "按间隔刷新证书列表。开启自动部署的证书独立每 15 分钟检查一次。", a.refreshPicker)
+						return
+					}
+					ui.Dynamic(func() {
+						snap := a.state.Get()
+						status := snap.Status
+						if snap.Online {
+							status = "已连接，可以接收云端消息。"
+							if snap.ReadOnly {
+								status = "已连接，取得管理员权限后才能执行部署。"
+							}
+						}
+						settingRow("WebSocket 任务通道", status, func() {
+							if !snap.Online {
+								ui.Button("立即重连").Style(control).Disabled(a.busy).OnClick(func() { a.submit(agent.Request{Action: "reconnect"}) })
+							} else {
+								ui.Text("在线").Style(muted, s.TextColor(positive))
+							}
+						})
+					})
+					settingRow("定时刷新", "按间隔更新证书、规则和 IIS 列表，不影响实时任务接收。", a.refreshPicker)
+				})
+			})
+			settingSection(monitorIcon, "本机与启动", func() {
+				if snap := a.state.Peek(); snap.Directory != "" {
+					metadata("证书目录", snap.Directory, true)
+					settingRow("登录时自动启动", "在当前用户的桌面会话中运行，不需要系统服务。", a.loginButton)
+					note := "关闭窗口后在托盘继续检查续签。退出程序或注销系统后停止。"
+					if !a.tray {
+						note = "系统托盘不可用，关闭窗口会退出程序。"
+					}
+					settingRow("系统托盘", note, nil)
+					return
+				}
+				ui.Dynamic(func() {
+					if a.state.Get().ReadOnly {
+						settingRow("查看模式", "可以查看证书，管理 IIS 和证书库需要管理员权限。", a.adminButton)
+					} else {
+						settingRow("管理员模式", "可管理 IIS 的 HTTPS 绑定和计算机证书库。", func() { ui.Icon(checkIcon).Style(s.TextColor(positive), s.FontSize(19)) })
+					}
+				})
+				settingRow("登录 Windows 时自动启动", "登录后以普通权限运行。已授权目标需要确认管理员权限后才能部署。", a.loginButton)
+				note := "关闭主窗口后保留托盘图标。右键退出或注销 Windows 后停止接收任务。"
+				if !a.tray {
+					note = "系统托盘不可用，关闭窗口会退出程序。"
+				}
+				settingRow("系统托盘", note, nil)
+			})
+		})
+	})
+}
+
+// loginButton 使用真实开关，系统写入失败时恢复到上一次已确认状态。
+func (a *app) loginButton() {
+	chosen := ui.NewSignal(a.login.Peek())
+	name := func() string {
+		if a.login.Get() {
+			return "关闭登录启动"
+		}
+		return "开启登录启动"
+	}
+	ui.Switch(chosen, "").Label(name).Tooltip(name).Disabled(a.busy)
+	ui.Watch(chosen.Get, func(enabled, prev bool) {
+		if enabled == a.login.Peek() {
+			return
+		}
+		if a.setLogin == nil || a.setLogin(enabled) != nil {
+			a.message.Set("无法更新登录启动项，请检查系统权限和程序路径。")
+			chosen.Set(a.login.Peek())
+			return
+		}
+		a.login.Set(enabled)
+		a.message.Set("")
+	})
+}
+
+// intervalName 零值与旧版配置等价，不在升级后静默增加定时请求。
+func intervalName(minutes int) string {
+	if minutes == 0 {
+		return "仅按需刷新"
+	}
+	return fmt.Sprintf("每 %d 分钟", minutes)
+}
+
+// refreshPicker 把选择写入加密配置。重新挂载或写入失败回退时都不触发额外保存。
+func (a *app) refreshPicker() {
+	ui.Dynamic(func() {
+		saved := a.state.Get().RefreshMinutes
+		value := ui.NewSignal(intervalName(saved))
+		options := []string{}
+		intervals := []int{0, 5, 15, 30, 60}
+		for _, m := range intervals {
+			options = append(options, intervalName(m))
+		}
+		ui.Select(value, options).Label("刷新间隔").Style(field, s.Width(135)).Disabled(a.busy)
+		ui.Watch(value.Get, func(v, prev string) {
+			if prev == "" || v == intervalName(saved) || a.busy.Peek() {
+				return
+			}
+			for _, m := range intervals {
+				if v == intervalName(m) {
+					a.submit(agent.Request{Action: "preferences", RefreshMinutes: m})
+					return
+				}
+			}
+		})
+	})
+}

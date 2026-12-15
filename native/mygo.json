@@ -1,0 +1,23 @@
+{
+  "name": "ANSSL",
+  "identifier": "cn.anssl.desktop",
+  "version": "0.1.0",
+  "out": "build",
+  "slug": "anssl-native",
+  "icon": "resources/icon.png",
+  "resourcesExclude": ["**/*"],
+  "windows": {
+    "displayName": "ANSSL 证书部署"
+  },
+  "linux": {
+    "webview": false,
+    "comment": "管理、转换和部署 ANSSL 网站证书",
+    "categories": ["Utility", "Network"]
+  },
+  "updates": {
+    "github": "https-cert/deploy",
+    "tagPrefix": "native-v",
+    "publicKey": "Nncgsit2W94Vj6FTIKWMWul1Ik/VtcDviJ3v+4PFaxc=",
+    "deltas": 0
+  }
+}

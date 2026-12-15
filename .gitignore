@@ -21,7 +21,10 @@ go.work.sum
 
 # Local environment and editor files
 .env
+.env.local
+.env.*.local
 .DS_Store
+.mimocode-project-id
 # .idea/
 # .vscode/
 
@@ -40,10 +43,21 @@ go.work.sum
 /known_hosts
 /install.sh
 /release.sh
+# Keep the public CLI installer referenced by both READMEs.
+/scripts/*
+!/scripts/install.sh
+
+# Signing files may be generated from the repository root or the desktop module.
+mygo-update*.key
+mygo-update*.pub
+*.pfx
+*.p12
+*.p8
 
 # Local planning and assistant files
 /goal/
 /.claude/
+/.qoder/
 /AGENTS.md
 /CLAUDE.md
 docs/

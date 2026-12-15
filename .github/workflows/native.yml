@@ -1,0 +1,133 @@
+name: ANSSL Desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ['native-v*']
+    paths:
+      - 'native/**'
+      - 'pb/deployPB/**'
+      - 'go.mod'
+      - '.github/workflows/native.yml'
+  pull_request:
+    paths:
+      - 'native/**'
+      - 'pb/deployPB/**'
+      - 'go.mod'
+      - '.github/workflows/native.yml'
+  # 手动触发只提供构建预览，发布须由 native-v* 标签触发。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+env:
+  GOWORK: 'off'
+defaults:
+  run:
+    shell: bash
+    working-directory: native
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+      - name: Install Linux desktop and Chinese text libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgtk-4-1 libsecret-1-0 fonts-noto-cjk shellcheck
+      - name: Test on the target OS
+        run: |
+          go mod verify
+          CGO_ENABLED=0 go test -count=1 ./...
+          if [[ "$RUNNER_OS" != Linux ]]; then go tool mygo vet .; fi
+      - name: Check data races, platform-specific code and packaging
+        if: runner.os == 'Linux'
+        run: |
+          go test -race ./...
+          make vet
+          # 只检查展开后的打包命令，实际打包在 macOS 上运行。
+          make --no-print-directory -n package | shellcheck -s bash -
+
+  # 一次构建所有平台，共享一份校验清单，避免多任务并发覆盖同一发布资产。
+  package:
+    needs: test
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+      # 预览和标签构建都从仓库中的版本配置和更新记录生成发布说明。
+      - name: Check desktop version and extract release notes
+        run: |
+          version=$(go run ./cmd/dist -version)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/native-v* && "$GITHUB_REF_NAME" != "native-v$version" ]]; then
+            echo "::error::Expected desktop tag native-v$version"
+            exit 1
+          fi
+          mkdir -p build
+          awk -v title="## $version" '/^## / { section = ($0 == title); next } section { print }' CHANGELOG.md > build/notes.md
+          grep -q '[^[:space:]]' build/notes.md || { echo "::error::Missing release notes for $version"; exit 1; }
+      - name: Install NSIS for Windows installers
+        run: brew install makensis
+      - name: Build preview installers
+        if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/native-v')
+        run: make package DIST=build/dist
+      - name: Sign and verify the six desktop updates
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/native-v')
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: make package SIGNED=1 DIST=build/dist
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: native-packages
+          path: |
+            native/build/dist/
+            native/build/notes.md
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  draft:
+    needs: package
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/native-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: native-packages
+          path: native/build
+      - name: Create a draft without replacing the CLI latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd build/dist && sha256sum --strict -c SHA256SUMS)
+          version="${GITHUB_REF_NAME#native-v}"
+          test -s build/notes.md
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --latest=false \
+            --title "ANSSL Desktop v$version" --notes-file build/notes.md build/dist/*

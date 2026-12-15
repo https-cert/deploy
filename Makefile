@@ -1,6 +1,6 @@
 .PHONY: build build-mac build-linux build-windows compress build-compress proto clean install
 
-VERSION ?= $(shell git describe --tags --abbrev=0 2>/dev/null || echo dev)
+VERSION ?= $(shell git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo dev)
 BASE_LDFLAGS := -X github.com/https-cert/deploy/internal/config.Version=$(VERSION)
 STRIP_LDFLAGS := -s -w $(BASE_LDFLAGS)
 

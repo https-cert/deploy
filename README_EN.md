@@ -2,6 +2,8 @@
 
 [中文说明](README.md)
 
+For a graphical certificate manager, converter and deployment tool, see [ANSSL Desktop for Windows, macOS and Linux](native/README.md). The desktop app has its own releases and runs without a CLI service.
+
 An automated SSL certificate deployment tool for downloading certificates from [anssl.cn](https://anssl.cn) and deploying them to your servers.
 
 ## Features

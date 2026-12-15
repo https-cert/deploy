@@ -2,6 +2,8 @@
 
 [English README](README_EN.md)
 
+使用图形界面管理、转换或部署证书，请查看 [ANSSL 桌面版（Windows、macOS、Linux）](native/README.md)。桌面版单独发布，无需安装 CLI 服务。
+
 一个自动化的 SSL 证书部署工具，用于从 [anssl.cn](https://anssl.cn) 下载并部署证书到服务器。
 
 ## 特性

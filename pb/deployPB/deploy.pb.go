@@ -261,6 +261,8 @@ const (
 	DeploymentType_DEPLOYMENT_TYPE_TOS_CUSTOM_DOMAIN               DeploymentType = 24 // 火山引擎 TOS 自定义域名
 	DeploymentType_DEPLOYMENT_TYPE_ELB                             DeploymentType = 25 // 华为云 ELB
 	DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_CADDY_CERT            DeploymentType = 26 // Caddy 证书部署
+	DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_IIS_WEBSITE_CERT      DeploymentType = 27 // Windows IIS 现有 HTTPS 绑定
+	DeploymentType_DEPLOYMENT_TYPE_ANSSL_CLI_WINDOWS_STORE_CERT    DeploymentType = 28 // Windows 本地计算机个人证书库
 )
 
 // Enum value maps for DeploymentType.
@@ -292,6 +294,8 @@ var (
 		24: "DEPLOYMENT_TYPE_TOS_CUSTOM_DOMAIN",
 		25: "DEPLOYMENT_TYPE_ELB",
 		26: "DEPLOYMENT_TYPE_ANSSL_CLI_CADDY_CERT",
+		27: "DEPLOYMENT_TYPE_ANSSL_CLI_IIS_WEBSITE_CERT",
+		28: "DEPLOYMENT_TYPE_ANSSL_CLI_WINDOWS_STORE_CERT",
 	}
 	DeploymentType_value = map[string]int32{
 		"DEPLOYMENT_TYPE_UNSPECIFIED":                     0,
@@ -320,6 +324,8 @@ var (
 		"DEPLOYMENT_TYPE_TOS_CUSTOM_DOMAIN":               24,
 		"DEPLOYMENT_TYPE_ELB":                             25,
 		"DEPLOYMENT_TYPE_ANSSL_CLI_CADDY_CERT":            26,
+		"DEPLOYMENT_TYPE_ANSSL_CLI_IIS_WEBSITE_CERT":      27,
+		"DEPLOYMENT_TYPE_ANSSL_CLI_WINDOWS_STORE_CERT":    28,
 	}
 )
 
@@ -2127,15 +2133,18 @@ func (x *DeploymentTestResponse) GetResult() *DeploymentExecutionResult {
 
 // DeploymentExecuteRequest 请求客户端执行证书部署。
 type DeploymentExecuteRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	RequestId     string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"` // 请求 ID
-	Selector      *DeploymentSelector    `protobuf:"bytes,2,opt,name=selector,proto3" json:"selector,omitempty"`                    // 部署目标
-	Domain        string                 `protobuf:"bytes,3,opt,name=domain,proto3" json:"domain,omitempty"`                        // 证书主域名
-	Url           string                 `protobuf:"bytes,4,opt,name=url,proto3" json:"url,omitempty"`                              // 可选证书下载 URL
-	Cert          string                 `protobuf:"bytes,5,opt,name=cert,proto3" json:"cert,omitempty"`                            // 完整证书链
-	Key           string                 `protobuf:"bytes,6,opt,name=key,proto3" json:"key,omitempty"`                              // 私钥
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                  protoimpl.MessageState `protogen:"open.v1"`
+	RequestId              string                 `protobuf:"bytes,1,opt,name=request_id,json=requestId,proto3" json:"request_id,omitempty"`                                        // 请求 ID
+	Selector               *DeploymentSelector    `protobuf:"bytes,2,opt,name=selector,proto3" json:"selector,omitempty"`                                                           // 部署目标
+	Domain                 string                 `protobuf:"bytes,3,opt,name=domain,proto3" json:"domain,omitempty"`                                                               // 证书主域名
+	Url                    string                 `protobuf:"bytes,4,opt,name=url,proto3" json:"url,omitempty"`                                                                     // 可选证书下载 URL
+	Cert                   string                 `protobuf:"bytes,5,opt,name=cert,proto3" json:"cert,omitempty"`                                                                   // 完整证书链
+	Key                    string                 `protobuf:"bytes,6,opt,name=key,proto3" json:"key,omitempty"`                                                                     // 私钥
+	CertKey                string                 `protobuf:"bytes,7,opt,name=cert_key,json=certKey,proto3" json:"cert_key,omitempty"`                                              // OpenAPI 下载所用外部证书标识，引用模式下不再内联私钥
+	CertificateFingerprint string                 `protobuf:"bytes,8,opt,name=certificate_fingerprint,json=certificateFingerprint,proto3" json:"certificate_fingerprint,omitempty"` // 规范化后的完整 DER 证书链按顺序拼接的 SHA-256，小写十六进制
+	TaskId                 string                 `protobuf:"bytes,9,opt,name=task_id,json=taskId,proto3" json:"task_id,omitempty"`                                                 // 同一部署任务多次投递共用的十进制 ID
+	unknownFields          protoimpl.UnknownFields
+	sizeCache              protoimpl.SizeCache
 }
 
 func (x *DeploymentExecuteRequest) Reset() {
@@ -2206,6 +2215,27 @@ func (x *DeploymentExecuteRequest) GetCert() string {
 func (x *DeploymentExecuteRequest) GetKey() string {
 	if x != nil {
 		return x.Key
+	}
+	return ""
+}
+
+func (x *DeploymentExecuteRequest) GetCertKey() string {
+	if x != nil {
+		return x.CertKey
+	}
+	return ""
+}
+
+func (x *DeploymentExecuteRequest) GetCertificateFingerprint() string {
+	if x != nil {
+		return x.CertificateFingerprint
+	}
+	return ""
+}
+
+func (x *DeploymentExecuteRequest) GetTaskId() string {
+	if x != nil {
+		return x.TaskId
 	}
 	return ""
 }
@@ -4385,7 +4415,7 @@ const file_deployPB_deploy_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x128\n" +
 	"\bselector\x18\x02 \x01(\v2\x1c.deployPB.DeploymentSelectorR\bselector\x12;\n" +
-	"\x06result\x18\x03 \x01(\v2#.deployPB.DeploymentExecutionResultR\x06result\"\xc3\x01\n" +
+	"\x06result\x18\x03 \x01(\v2#.deployPB.DeploymentExecutionResultR\x06result\"\xb0\x02\n" +
 	"\x18DeploymentExecuteRequest\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x128\n" +
@@ -4393,7 +4423,10 @@ const file_deployPB_deploy_proto_rawDesc = "" +
 	"\x06domain\x18\x03 \x01(\tR\x06domain\x12\x10\n" +
 	"\x03url\x18\x04 \x01(\tR\x03url\x12\x12\n" +
 	"\x04cert\x18\x05 \x01(\tR\x04cert\x12\x10\n" +
-	"\x03key\x18\x06 \x01(\tR\x03key\"\xb1\x01\n" +
+	"\x03key\x18\x06 \x01(\tR\x03key\x12\x19\n" +
+	"\bcert_key\x18\a \x01(\tR\acertKey\x127\n" +
+	"\x17certificate_fingerprint\x18\b \x01(\tR\x16certificateFingerprint\x12\x17\n" +
+	"\atask_id\x18\t \x01(\tR\x06taskId\"\xb1\x01\n" +
 	"\x19DeploymentExecuteResponse\x12\x1d\n" +
 	"\n" +
 	"request_id\x18\x01 \x01(\tR\trequestId\x128\n" +
@@ -4609,7 +4642,7 @@ const file_deployPB_deploy_proto_rawDesc = "" +
 	"&DNS_OPERATION_STATUS_PERMISSION_DENIED\x10\x06\x12$\n" +
 	" DNS_OPERATION_STATUS_UNSUPPORTED\x10\a\x12\x1f\n" +
 	"\x1bDNS_OPERATION_STATUS_FAILED\x10\b\x12$\n" +
-	" DNS_OPERATION_STATUS_UNCONFIRMED\x10\t*\xd4\a\n" +
+	" DNS_OPERATION_STATUS_UNCONFIRMED\x10\t*\xb6\b\n" +
 	"\x0eDeploymentType\x12\x1f\n" +
 	"\x1bDEPLOYMENT_TYPE_UNSPECIFIED\x10\x00\x12(\n" +
 	"$DEPLOYMENT_TYPE_ANSSL_CLI_NGINX_CERT\x10\x01\x12\x1f\n" +
@@ -4637,7 +4670,9 @@ const file_deployPB_deploy_proto_rawDesc = "" +
 	"!DEPLOYMENT_TYPE_OBS_CUSTOM_DOMAIN\x10\x17\x12%\n" +
 	"!DEPLOYMENT_TYPE_TOS_CUSTOM_DOMAIN\x10\x18\x12\x17\n" +
 	"\x13DEPLOYMENT_TYPE_ELB\x10\x19\x12(\n" +
-	"$DEPLOYMENT_TYPE_ANSSL_CLI_CADDY_CERT\x10\x1a\"\x04\b\x05\x10\x05*\x84\x01\n" +
+	"$DEPLOYMENT_TYPE_ANSSL_CLI_CADDY_CERT\x10\x1a\x12.\n" +
+	"*DEPLOYMENT_TYPE_ANSSL_CLI_IIS_WEBSITE_CERT\x10\x1b\x120\n" +
+	",DEPLOYMENT_TYPE_ANSSL_CLI_WINDOWS_STORE_CERT\x10\x1c\"\x04\b\x05\x10\x05*\x84\x01\n" +
 	"\x14DeploymentTargetMode\x12&\n" +
 	"\"DEPLOYMENT_TARGET_MODE_UNSPECIFIED\x10\x00\x12\x1f\n" +
 	"\x1bDEPLOYMENT_TARGET_MODE_NONE\x10\x01\x12#\n" +
