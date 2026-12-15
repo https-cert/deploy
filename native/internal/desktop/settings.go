@@ -138,7 +138,13 @@ func (a *app) settings() {
 						}
 					})
 					ui.Show(a.editing, func() { a.keyForm(true) })
-				}, func() { a.keyForm(false) })
+				}, func() {
+					if snap := a.state.Peek(); snap.StartupEnabled && snap.ReadOnly {
+						ui.Text("已配置开机自动部署。请以管理员身份重启，查看云端证书和管理部署规则。").Style(muted, s.Width(s.Fill))
+						return
+					}
+					a.keyForm(false)
+				})
 			})
 			ui.Show(func() bool { return a.state.Get().ID != "" }, func() {
 				settingSection(syncIcon, "连接与同步", func() {
@@ -184,13 +190,61 @@ func (a *app) settings() {
 						settingRow("管理员模式", "可管理 IIS 的 HTTPS 绑定和计算机证书库。", func() { ui.Icon(checkIcon).Style(s.TextColor(positive), s.FontSize(19)) })
 					}
 				})
-				settingRow("登录 Windows 时自动启动", "登录后以普通权限运行。已授权目标需要确认管理员权限后才能部署。", a.loginButton)
-				note := "关闭主窗口后保留托盘图标。右键退出或注销 Windows 后停止接收任务。"
-				if !a.tray {
-					note = "系统托盘不可用，关闭窗口会退出程序。"
-				}
-				settingRow("系统托盘", note, nil)
+				ui.Dynamic(func() {
+					snap := a.state.Get()
+					a.startupRow(snap)
+					login := "登录后以普通权限打开桌面程序，部署需要管理员权限。"
+					tray := "关闭窗口后保留托盘图标。退出程序或注销 Windows 后停止接收任务。"
+					if !a.tray {
+						tray = "系统托盘不可用，关闭窗口会退出程序。"
+					}
+					if snap.StartupEnabled {
+						login = "登录后打开桌面程序，方便查看部署状态。"
+						tray = "关闭窗口后可从托盘重新打开。退出桌面程序不影响后台服务。"
+						if !a.tray {
+							tray = "系统托盘不可用，关闭窗口会退出桌面程序。"
+						}
+						if snap.StartupProblem != "" {
+							ui.Text(snap.StartupProblem).Style(muted, s.TextColor(amber), s.Width(s.Fill))
+							tray = "服务恢复前，请保持管理员窗口运行。"
+						}
+					}
+					settingRow("登录 Windows 时自动启动", login, a.loginButton)
+					settingRow("系统托盘", tray, nil)
+				})
 			})
+		})
+	})
+}
+
+// startupRow 将系统启动与用户登录分开。确认完成前，开关始终显示已生效的设置。
+func (a *app) startupRow(snap *agent.Snapshot) {
+	enabled := snap.StartupEnabled
+	hint := "开机后由 Windows 服务接收已授权的部署任务，无需登录。"
+	label := "启用开机自动部署"
+	if enabled {
+		label = "停用开机自动部署"
+	}
+	if snap.ReadOnly {
+		hint += " 更改此项需要管理员权限。"
+	} else if !enabled && snap.ID == "" {
+		hint += " 请先验证 Access Key。"
+	}
+	settingRow("开机自动部署", hint, func() {
+		chosen := ui.NewSignal(enabled)
+		ui.Switch(chosen, "").Label(label).Tooltip(label).Disabled(func() bool {
+			return a.busy.Get() || snap.ReadOnly || !enabled && snap.ID == ""
+		})
+		ui.Watch(chosen.Get, func(next, _ bool) {
+			if next == enabled {
+				return
+			}
+			chosen.Set(enabled)
+			if next {
+				a.ask("开启自动部署服务", "将安装随 Windows 启动的 ANSSL 服务，以本地系统身份运行。Access Key 和授权配置将加密保存到仅系统和管理员可访问的目录。服务只执行已获本机授权的任务，退出桌面程序或注销后仍可部署。", agent.Request{Action: "enableStartup"})
+			} else {
+				a.ask("关闭自动部署服务", "将移除本账号的 Windows 服务，把最新配置保存回当前用户。已安装的证书和授权保留，退出桌面程序后停止自动部署。", agent.Request{Action: "disableStartup"})
+			}
 		})
 	})
 }

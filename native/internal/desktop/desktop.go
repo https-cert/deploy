@@ -71,6 +71,7 @@ func runDesktop() error {
 		d.model.state.Set(&agent.Snapshot{Status: "配置不可用"})
 	} else {
 		d.worker = worker
+		defer worker.Close()
 		state := worker.Handle(ctx, agent.Request{Action: "status"})
 		d.model.state.Set(&state)
 		if state.ID != "" {
@@ -121,7 +122,7 @@ func (d *desktop) closeWindow(e *mygo.CloseEvent) {
 
 // startHidden 首次配置、托盘不可用或待确认部署权限时，让用户看得到下一步操作。
 func startHidden(atLogin, tray bool, s *agent.Snapshot) bool {
-	return atLogin && tray && s.ID != "" && !(s.ReadOnly && len(s.Allowed) > 0)
+	return atLogin && tray && s.StartupProblem == "" && (s.StartupEnabled || s.ID != "" && !(s.ReadOnly && len(s.Allowed) > 0))
 }
 
 // ready 使用内嵌图标创建系统托盘。窗口可隐藏，部署任务由应用本身持有。
@@ -137,7 +138,10 @@ func (d *desktop) ready(ctx context.Context, atLogin bool) {
 		mygo.App.Quit()
 	}
 	if d.worker != nil {
-		d.jobs.Go(func() { d.worker.Run(ctx) })
+		// 普通登录窗口不另建连接，云端设备仍由系统服务持有。
+		if snap := a.state.Peek(); !snap.StartupEnabled || !snap.ReadOnly {
+			d.jobs.Go(func() { d.worker.Run(ctx) })
+		}
 		items := []*mygo.MenuItem{{Label: "打开 ANSSL", Click: func(*mygo.MenuItem, *mygo.Window) { d.show() }}}
 		if a.updates != nil && a.updates.check != nil {
 			items = append(items, &mygo.MenuItem{Label: "检查更新…", Click: func(*mygo.MenuItem, *mygo.Window) { a.checkUpdates() }})
@@ -212,6 +216,19 @@ func refreshResult(next agent.Snapshot, previous *agent.Snapshot) outcome {
 // perform 让本机偏好和立即重连无需等待全量网络请求，验证失败不丢失原账号。
 func perform(ctx context.Context, handle func(context.Context, agent.Request) agent.Snapshot, r agent.Request, previous *agent.Snapshot) outcome {
 	result := handle(ctx, r)
+	if r.Action == "enableStartup" || r.Action == "disableStartup" {
+		// 开关只更改本机状态，断网时也能操作，保留已经加载的证书与规则。
+		next := *previous
+		next.StartupEnabled, next.StartupProblem = result.StartupEnabled, result.StartupProblem
+		out := outcome{state: &next, problem: result.Error}
+		if result.Error == "" {
+			out.success = "已关闭开机自动部署"
+			if next.StartupEnabled {
+				out.success = "已开启开机自动部署"
+			}
+		}
+		return out
+	}
 	if r.Action == "import" || r.Action == "remove" {
 		// 本机操作成功与否都重新枚举，不依赖云端登录或证书下载服务。
 		local := handle(ctx, agent.Request{Action: "local"})
@@ -414,6 +431,7 @@ func (d *desktop) bind(parent context.Context) {
 			"rules": "正在同步规则…", "refresh": "正在刷新…", "allow": "正在授权…", "deny": "正在撤销…",
 			"connect": "正在验证密钥…", "deploy": "正在部署…", "save": "正在保存规则…",
 			"preferences": "正在保存…", "reconnect": "正在重连…",
+			"enableStartup": "正在开启开机自动部署…", "disableStartup": "正在关闭开机自动部署…",
 		}[r.Action])
 		a.message.Set("")
 		d.jobs.Go(func() {

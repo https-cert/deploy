@@ -3,6 +3,7 @@ package desktop
 
 import (
 	"cmp"
+	"os"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -10,6 +11,7 @@ import (
 	"github.com/https-cert/deploy/native/internal/agent"
 	"github.com/https-cert/deploy/native/internal/convert"
 	"github.com/https-cert/deploy/native/internal/openapi"
+	"github.com/https-cert/deploy/native/internal/platform"
 )
 
 // 正式版本来自 mygo.json 及打包参数，直接运行 Go 和界面测试沿用首发版。
@@ -184,5 +186,9 @@ func (a *app) ask(title, text string, r agent.Request, fields ...dialogField) {
 func Run() error {
 	mygo.App.SetName("ANSSL")
 	version = cmp.Or(mygo.App.Version(), version)
+	// 服务仅接受 SCM 的启动请求，不能创建窗口、托盘、更新器或桌面单实例锁。
+	if handled, err := platform.RunService(os.Args[1:], version); handled {
+		return err
+	}
 	return runDesktop()
 }

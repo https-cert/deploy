@@ -17,16 +17,21 @@ func Open(version string) (*agent.Agent, error) {
 	if err != nil {
 		return nil, errors.New("无法定位当前用户的本地数据目录")
 	}
-	store := configStore{dir: dir, protect: protect}
-	cfg, err := store.load()
-	if err != nil {
-		return nil, err
-	}
-	return agent.New(Machine{}, cfg, store.save, version, windows.GetCurrentProcessToken().IsElevated()), nil
+	return openWindows(version, configStore{dir: dir, protect: protect})
 }
 
 // protect 使用当前用户的 DPAPI，不启用机器范围解密，也不弹出凭据窗口。
 func protect(src []byte, encrypt bool) ([]byte, error) {
+	return protectData(src, encrypt, 0)
+}
+
+// protectMachine 仅配合服务专用目录使用，允许 LocalSystem 在用户尚未登录时解密。
+func protectMachine(src []byte, encrypt bool) ([]byte, error) {
+	return protectData(src, encrypt, windows.CRYPTPROTECT_LOCAL_MACHINE)
+}
+
+// protectData 加密时指定保护范围，解密时由 DPAPI 读取密文内的范围。
+func protectData(src []byte, encrypt bool, scope uint32) ([]byte, error) {
 	if len(src) == 0 {
 		return nil, errors.New("本机配置为空")
 	}
@@ -34,7 +39,7 @@ func protect(src []byte, encrypt bool) ([]byte, error) {
 	var dst windows.DataBlob
 	var err error
 	if encrypt {
-		err = windows.CryptProtectData(&input, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &dst)
+		err = windows.CryptProtectData(&input, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN|scope, &dst)
 	} else {
 		err = windows.CryptUnprotectData(&input, nil, nil, 0, nil, windows.CRYPTPROTECT_UI_FORBIDDEN, &dst)
 	}

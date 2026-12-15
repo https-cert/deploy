@@ -88,6 +88,10 @@ func (a *app) sidebarStatus(compact *ui.Signal[bool]) {
 			snap := a.state.Get()
 			text, color, icon := "未连接", faint, alertIcon
 			switch {
+			case snap.StartupProblem != "":
+				text, color, icon = "开机部署异常", amber, alertIcon
+			case snap.StartupEnabled && snap.ReadOnly:
+				text, color, icon = "已启用开机部署", accent, serverIcon
 			case snap.Online:
 				text, color, icon = "云端在线", positive, checkIcon
 			case snap.Directory != "" && snap.ID != "":

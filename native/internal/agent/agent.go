@@ -44,6 +44,8 @@ type Request struct {
 
 // Snapshot 只包含界面需要的公开数据，不包含私钥和账号凭据。
 type Snapshot struct {
+	StartupProblem string                 // StartupProblem 是启动时发现的 Windows 服务异常。
+	StartupEnabled bool                   // StartupEnabled 表示此账号已注册 Windows 开机部署服务。
 	Directory      string                 // Directory 非空时代表文件部署平台，只使用当前用户目录。
 	Temporary      bool                   // Temporary 标识缺少密钥服务，只在本次运行保存配置。
 	FileRules      []FileRule             // FileRules 保留本机自动部署的版本与失败原因。
@@ -72,6 +74,7 @@ type Snapshot struct {
 
 // Agent 在桌面进程中运行 Windows 任务通道或文件续签检查，隐藏窗口不影响任务。
 type Agent struct {
+	Startup        *Startup           // Startup 由 Windows 平台在第一次读取快照前绑定。
 	Temporary      bool               // Temporary 只在平台初始化期间设置，不允许运行时改变存储模式。
 	fileCheck      time.Time          // fileCheck 受 mu 保护，记录上一次本机规则检查时间。
 	fileProblem    string             // fileProblem 是本机检查整体错误，避免日志反复出现相同的网络故障。
@@ -118,6 +121,10 @@ func (a *Agent) snapshot() (Config, Snapshot) {
 	c.Installed = slices.Clone(c.Installed)
 	c.FileRules = slices.Clone(c.FileRules)
 	s := Snapshot{Installed: c.Installed, RefreshMinutes: c.RefreshMinutes, ReadOnly: !a.elevated, ID: c.ID, Allowed: c.Allowed, Online: a.online, Status: a.status, Events: c.Events}
+	if a.Startup != nil {
+		s.StartupEnabled = a.Startup.Enabled
+		s.StartupProblem = a.Startup.Problem
+	}
 	if files, ok := a.Machine.(fileMachine); ok {
 		s.Directory = files.Directory()
 		s.Temporary = a.Temporary
@@ -235,6 +242,11 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 	c, s := a.snapshot()
 	// 窗口隐藏按钮之外，执行器也必须独立核验当前权限。
 	if !a.elevated {
+		// 后台服务持有配置时，普通窗口只做本机查看，不能用旧凭据另建连接。
+		if s.StartupEnabled && r.Action != "status" && r.Action != "local" && r.Action != "refresh" {
+			s.Error = errAdmin.Error()
+			return s
+		}
 		switch r.Action {
 		case "status", "connect", "refresh", "local", "rules", "preferences", "reconnect":
 		default:
@@ -263,6 +275,8 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 	switch r.Action {
 	case "status":
 		return s
+	case "enableStartup", "disableStartup":
+		err = a.changeStartup(ctx, r.Action == "enableStartup")
 	case "preferences":
 		a.write.Lock()
 		defer a.write.Unlock()

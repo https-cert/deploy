@@ -112,3 +112,6 @@ func WaitForExit(uint32) error { return errors.ErrUnsupported }
 
 // OpenConsole 仅 Windows 分支能打开 MMC 与 IIS，其他系统从界面打开明确的受管目录。
 func OpenConsole(bool) error { return errors.ErrUnsupported }
+
+// RunService 非 Windows 平台只进入桌面启动参数校验。
+func RunService([]string, string) (bool, error) { return false, nil }
