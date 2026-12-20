@@ -122,7 +122,7 @@ func (d *desktop) closeWindow(e *mygo.CloseEvent) {
 
 // startHidden 首次配置、托盘不可用或待确认部署权限时，让用户看得到下一步操作。
 func startHidden(atLogin, tray bool, s *agent.Snapshot) bool {
-	return atLogin && tray && s.StartupProblem == "" && (s.StartupEnabled || s.ID != "" && !(s.ReadOnly && len(s.Allowed) > 0))
+	return atLogin && tray && !s.StartupRecovery && s.StartupProblem == "" && (s.StartupEnabled || s.ID != "" && !(s.ReadOnly && len(s.Allowed) > 0))
 }
 
 // ready 使用内嵌图标创建系统托盘。窗口可隐藏，部署任务由应用本身持有。
@@ -140,7 +140,13 @@ func (d *desktop) ready(ctx context.Context, atLogin bool) {
 	if d.worker != nil {
 		// 普通登录窗口不另建连接，云端设备仍由系统服务持有。
 		if snap := a.state.Peek(); !snap.StartupEnabled || !snap.ReadOnly {
-			d.jobs.Go(func() { d.worker.Run(ctx) })
+			workerCtx := ctx
+			if d.worker.Startup != nil && !snap.ReadOnly {
+				// 管理员退出也应让已接收的云端任务在原超时内上报，之后再归还服务通道。
+				d.worker.Handoff = ctx.Done()
+				workerCtx = context.WithoutCancel(ctx)
+			}
+			d.jobs.Go(func() { d.worker.Run(workerCtx) })
 		}
 		items := []*mygo.MenuItem{{Label: "打开 ANSSL", Click: func(*mygo.MenuItem, *mygo.Window) { d.show() }}}
 		if a.updates != nil && a.updates.check != nil {
@@ -198,6 +204,9 @@ func refreshResult(next agent.Snapshot, previous *agent.Snapshot) outcome {
 		}
 	}
 	var problems []string
+	if next.DeployProblem != "" {
+		problems = append(problems, next.DeployProblem)
+	}
 	if next.CertError != "" {
 		problems = append(problems, "证书同步失败，"+next.CertError)
 	}
@@ -216,14 +225,27 @@ func refreshResult(next agent.Snapshot, previous *agent.Snapshot) outcome {
 // perform 让本机偏好和立即重连无需等待全量网络请求，验证失败不丢失原账号。
 func perform(ctx context.Context, handle func(context.Context, agent.Request) agent.Snapshot, r agent.Request, previous *agent.Snapshot) outcome {
 	result := handle(ctx, r)
-	if r.Action == "enableStartup" || r.Action == "disableStartup" {
+	if r.Action == "retryStartup" || r.Action == "resetStartup" {
+		out := outcome{state: &result, problem: result.Error}
+		if result.Error == "" {
+			out.success = "已重新读取服务配置"
+			if r.Action == "resetStartup" {
+				out.success = "已备份配置并关闭服务，请重新连接"
+			}
+		}
+		return out
+	}
+	if r.Action == "enableStartup" || r.Action == "disableStartup" || r.Action == "repairStartup" {
 		// 开关只更改本机状态，断网时也能操作，保留已经加载的证书与规则。
 		next := *previous
 		next.StartupEnabled, next.StartupProblem = result.StartupEnabled, result.StartupProblem
+		next.StartupVersion = result.StartupVersion
 		out := outcome{state: &next, problem: result.Error}
 		if result.Error == "" {
 			out.success = "已关闭开机自动部署"
-			if next.StartupEnabled {
+			if r.Action == "repairStartup" {
+				out.success = "已修复开机部署服务"
+			} else if next.StartupEnabled {
 				out.success = "已开启开机自动部署"
 			}
 		}
@@ -432,6 +454,7 @@ func (d *desktop) bind(parent context.Context) {
 			"connect": "正在验证密钥…", "deploy": "正在部署…", "save": "正在保存规则…",
 			"preferences": "正在保存…", "reconnect": "正在重连…",
 			"enableStartup": "正在开启开机自动部署…", "disableStartup": "正在关闭开机自动部署…",
+			"retryStartup": "正在重新检测配置…", "resetStartup": "正在备份并关闭服务…", "repairStartup": "正在修复开机部署服务…",
 		}[r.Action])
 		a.message.Set("")
 		d.jobs.Go(func() {
@@ -486,14 +509,18 @@ func (d *desktop) bind(parent context.Context) {
 			a.refresh()
 		}
 	})
-	// 状态检查只读取内存。定时刷新须用户明确开启，详情和确认窗口打开时暂缓。
+	// 在后台查询系统服务，窗口回调只读内存。定时刷新须用户明确开启。
 	d.jobs.Go(func() {
 		tick := time.NewTicker(3 * time.Second)
 		defer tick.Stop()
+		serviceCheck := time.NewTicker(15 * time.Second)
+		defer serviceCheck.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-serviceCheck.C:
+				d.worker.PollStartup()
 			case <-tick.C:
 				window.Post(func() {
 					if ctx.Err() != nil || a.busy.Peek() || a.modalOpen() || a.files.running.Peek() || a.key.Peek() != "" {
@@ -501,10 +528,11 @@ func (d *desktop) bind(parent context.Context) {
 					}
 					fresh := d.worker.Handle(ctx, agent.Request{Action: "status"})
 					old := a.state.Peek()
-					if fresh.Online != old.Online || !slices.Equal(fresh.Events, old.Events) || refreshDue(old, lastAttempt, time.Now()) {
+					if fresh.Online != old.Online || fresh.DeployProblem != old.DeployProblem || !slices.Equal(fresh.Events, old.Events) || refreshDue(old, lastAttempt, time.Now()) {
 						a.submit(agent.Request{Action: "refresh"})
-					} else if fresh.Status != old.Status || fresh.FileProblem != old.FileProblem || !fresh.LastFileCheck.Equal(old.LastFileCheck) {
+					} else if fresh.StartupProblem != old.StartupProblem || fresh.StartupVersion != old.StartupVersion || fresh.Status != old.Status || fresh.FileProblem != old.FileProblem || !fresh.LastFileCheck.Equal(old.LastFileCheck) {
 						next := *old
+						next.StartupProblem, next.StartupVersion = fresh.StartupProblem, fresh.StartupVersion
 						next.Status = fresh.Status
 						next.FileProblem, next.LastFileCheck = fresh.FileProblem, fresh.LastFileCheck
 						a.state.Set(&next)

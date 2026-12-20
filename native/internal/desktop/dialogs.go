@@ -1,8 +1,6 @@
 package desktop
 
 import (
-	"fmt"
-
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/https-cert/deploy/native/internal/openapi"
@@ -64,7 +62,7 @@ func (a *app) dialogs() {
 func (a *app) confirmDialog(p *confirmation, panel ui.Element) {
 	dismiss := func() { a.pending.Set(nil) }
 	heading, icon := p.title, shieldIcon
-	destructive := p.request.Action == "unpublish" || p.request.Action == "forgetFile" || p.request.Action == "deny" || p.request.Previous != nil
+	destructive := p.request.Action == "resetStartup" || p.request.Action == "unpublish" || p.request.Action == "forgetFile" || p.request.Action == "deny" || p.request.Previous != nil
 	switch p.request.Action {
 	case "deploy":
 		heading, icon = "部署证书到本机", serverIcon
@@ -123,7 +121,7 @@ func (a *app) certificateDetails(c *openapi.Certificate, panel ui.Element) {
 		})
 		names := certNames(*c)
 		ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
-			ui.Text(fmt.Sprintf("覆盖域名（%d）", len(names))).Style(muted)
+			ui.Textf("覆盖域名（%d）", len(names)).Style(muted)
 			ui.Column().Style(s.Width(s.Fill), s.Padding(12, 14), s.Gap(7), s.Background(soft), s.Radius(8)).Children(func() {
 				for _, name := range names {
 					ui.Text(name).Style(s.Width(s.Fill), s.FontSize(13), s.BreakAll(true), s.LineHeight(1.45))

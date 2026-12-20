@@ -239,9 +239,9 @@ func (a *app) targetList(snap *agent.Snapshot, items []destination, current *ui.
 	ui.Column().Style(s.Width(func() float32 { return min(336, max(246, size.Get().Width*0.265)) }), s.Height(s.Fill), s.Gap(12), s.PaddingRight(16), s.BorderWidth(0, 1, 0, 0), s.BorderColor(line), s.NoShrink(true)).Children(func() {
 		ui.Row().Style(row).Children(func() { searchField(a.siteQuery, "搜索目标", "搜索站点或主机名") })
 		if only {
-			ui.Text(fmt.Sprintf("已关联的位置  ·  %d 个", len(items))).Style(caption)
+			ui.Textf("已关联的位置  ·  %d 个", len(items)).Style(caption)
 		} else {
-			ui.Text(fmt.Sprintf("部署位置  ·  %d 个 IIS 绑定", len(snap.Sites))).Style(caption)
+			ui.Textf("部署位置  ·  %d 个 IIS 绑定", len(snap.Sites)).Style(caption)
 		}
 		list := ui.List(filtered, func(d destination) string { return d.id }, func(d destination, _ ui.ListRow) {
 			ui.Button("").Label(d.displayName()).Style(flat, s.Width(s.Fill), s.Height(60), s.Justify(s.Start), s.Padding(0, 9), s.Gap(8), s.TextColor(ink), s.Dynamic(func() s.Attr {

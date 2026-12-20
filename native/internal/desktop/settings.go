@@ -102,8 +102,32 @@ func (a *app) keyForm(configured bool) {
 	})
 }
 
-// settings 独立显示 OpenAPI、部署通道和系统权限；联网失败不能清除已保存的凭据。
+// settings 不能将读不到的服务配置当作首次使用，恢复后再开放凭据编辑。
 func (a *app) settings() {
+	ui.Show(func() bool { return a.state.Get().StartupRecovery }, a.serviceRecovery, a.connectionSettings)
+}
+
+// serviceRecovery 把无损重试与需要确认的备份重置分开，离线时同样可用。
+func (a *app) serviceRecovery() {
+	ui.ScrollView().Style(fillBody).Children(func() {
+		ui.Column().Style(s.Width(s.Fill), s.Gap(20), s.Padding(8, 12, 12, 0)).Children(func() {
+			settingSection(alertIcon, "无法读取开机部署配置", func() {
+				ui.Text("后台服务的配置可能已丢失、损坏或暂时无法解密。原文件保持不变，恢复前已暂停接收任务。").Style(muted, s.Width(s.Fill), s.LineHeight(1.5))
+				settingRow("重新检测", "检查服务目录和权限，或还原配置文件后重试。", func() {
+					ui.PrimaryButton("重新检测配置").Style(control).Disabled(a.busy).OnClick(func() { a.submit(agent.Request{Action: "retryStartup"}) })
+				})
+			})
+			settingRow("重新配置", "如果无法恢复，可以备份现有配置并关闭服务。已安装的证书和 IIS 绑定会保留。", func() {
+				ui.Button("备份并关闭服务").Style(control).Disabled(a.busy).OnClick(func() {
+					a.ask("确认备份并关闭", "将现有服务和用户配置的密文备份到 Program Files 下独立的 ANSSLDeployment-…-backup-… 目录，只有管理员和系统可以访问。随后移除本账号的后台服务并清空本机配置。需要重新连接并授权，已安装的证书和 IIS 绑定不变。", agent.Request{Action: "resetStartup"})
+				})
+			})
+		})
+	})
+}
+
+// connectionSettings 独立显示 OpenAPI、部署通道和系统权限，联网失败不能清除已保存的凭据。
+func (a *app) connectionSettings() {
 	ui.ScrollView().Style(fillBody).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(21), s.Padding(3, 10, 10, 0)).Children(func() {
 			a.updateSettings()
@@ -200,6 +224,22 @@ func (a *app) settings() {
 					}
 					if snap.StartupEnabled {
 						login = "登录后打开桌面程序，方便查看部署状态。"
+						status := "已注册，尚未记录版本"
+						if snap.StartupVersion != "" {
+							status = "版本 " + snap.StartupVersion
+						}
+						if snap.StartupProblem == "" {
+							status += " · 运行中"
+						} else {
+							status += " · 请检查服务"
+						}
+						settingRow("后台服务", status, func() {
+							if !snap.ReadOnly {
+								ui.Button("修复服务").Style(control).Disabled(a.busy).OnClick(func() {
+									a.ask("确认修复服务", "使用当前桌面版本更新后台副本，恢复开机启动和故障重启设置。保留账号、授权、证书和 IIS 绑定。", agent.Request{Action: "repairStartup"})
+								})
+							}
+						})
 						tray = "关闭窗口后可从托盘重新打开。退出桌面程序不影响后台服务。"
 						if !a.tray {
 							tray = "系统托盘不可用，关闭窗口会退出桌面程序。"
@@ -208,6 +248,9 @@ func (a *app) settings() {
 							ui.Text(snap.StartupProblem).Style(muted, s.TextColor(amber), s.Width(s.Fill))
 							tray = "服务恢复前，请保持管理员窗口运行。"
 						}
+					}
+					if !snap.StartupEnabled && snap.StartupProblem != "" {
+						ui.Text(snap.StartupProblem).Style(muted, s.TextColor(amber), s.Width(s.Fill))
 					}
 					settingRow("登录 Windows 时自动启动", login, a.loginButton)
 					settingRow("系统托盘", tray, nil)

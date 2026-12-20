@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,16 +13,21 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/egoist/mygo"
 	"github.com/https-cert/deploy/native/internal/agent"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/eventlog"
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
 const servicePrefix = "ANSSLDeployment-"
+const serviceDescription = "Windows 启动后接收 ANSSL 已授权的 IIS 和计算机证书库部署任务。版本 "
+const handoffTimeout = 135 * time.Second // 包含 95 秒任务、20 秒独立回滚、10 秒上报与交接余量。
 
 // bootService 每个 Windows 账号使用单独的服务和受限目录。管理员窗口与服务共用唯一的活动配置。
 type bootService struct {
+	version string      // version 是当前桌面发行版，用于检测是否需要升级服务副本。
 	name    string      // name 来自系统账号 SID 的摘要，不含账号名或云端凭据。
 	store   configStore // store 使用受限目录与机器 DPAPI，服务无需交互登录。
 	user    configStore // user 是关闭服务后恢复使用的当前用户 DPAPI 存储。
@@ -47,37 +51,49 @@ func serviceLocation(name string) (*bootService, error) {
 func (b *bootService) executable() string { return filepath.Join(b.store.dir, "ANSSL.exe") }
 
 // registered 普通窗口仅查询服务，不需要管理权限。操作前需核对完整命令，避免接管同名服务。
-func (b *bootService) registered() (bool, string, error) {
+func (b *bootService) registered() (agent.ServiceState, error) {
+	var state agent.ServiceState
 	h, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
-		return false, "", err
+		return state, err
 	}
 	defer windows.CloseServiceHandle(h)
 	name, err := windows.UTF16PtrFromString(b.name)
 	if err != nil {
-		return false, "", err
+		return state, err
 	}
 	handle, err := windows.OpenService(h, name, windows.SERVICE_QUERY_CONFIG|windows.SERVICE_QUERY_STATUS)
 	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
-		return false, "", nil
+		return state, nil
 	}
 	if err != nil {
-		return false, "", err
+		return state, err
 	}
 	service := mgr.Service{Name: b.name, Handle: handle}
 	defer service.Close()
 	cfg, err := b.verify(&service)
 	if err != nil {
-		return false, "", err
+		return state, err
 	}
-	if cfg.StartType != mgr.StartAutomatic {
-		return true, "服务启动类型已更改，重启后可能无法自动部署。请关闭后重新开启。", nil
+	state.Enabled = true
+	if version, ok := strings.CutPrefix(cfg.Description, serviceDescription); ok {
+		state.Version = version
 	}
+	state.Outdated = state.Version == "" || mygo.CompareUpdateVersions(b.version, state.Version) > 0
 	status, err := service.Query()
-	if err != nil || status.State != svc.Running && status.State != svc.StartPending {
-		return true, "后台服务未运行，请关闭开机自动部署后重新开启。", nil
+	switch {
+	case cfg.StartType != mgr.StartAutomatic:
+		// 不在管理员打开窗口时自动重新启用被手动禁用的服务。
+		state.Outdated = false
+		state.Problem = "服务启动类型已变更，请修复开机部署服务。"
+	case err != nil || status.State != svc.Running && status.State != svc.StartPending:
+		state.Problem = "后台服务未运行，请以管理员身份修复。"
+	case state.Outdated:
+		state.Problem = "服务副本待更新。请以管理员身份打开 ANSSL 同步后台版本。"
+	case mygo.CompareUpdateVersions(state.Version, b.version) > 0:
+		state.Problem = "后台服务比当前桌面程序新，请先更新桌面程序。"
 	}
-	return true, "", nil
+	return state, nil
 }
 
 // verify 只管理本程序为此账号登记的服务，拒绝覆盖其他服务。
@@ -92,10 +108,9 @@ func (b *bootService) verify(service *mgr.Service) (mgr.Config, error) {
 	return cfg, nil
 }
 
-// openWindows 仅管理员窗口接管现有服务。普通窗口不能与后台争用相同的云端设备 ID。
-func openWindows(version string, user configStore) (*agent.Agent, error) {
-	token := windows.GetCurrentProcessToken()
-	account, err := token.GetTokenUser()
+// currentService 从当前访问令牌确定服务，维护入口不能传入任意服务名或安装路径。
+func currentService(version string, user configStore) (*bootService, error) {
+	account, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
 		return nil, err
 	}
@@ -104,29 +119,62 @@ func openWindows(version string, user configStore) (*agent.Agent, error) {
 	if err != nil {
 		return nil, err
 	}
-	b.user = user
-	enabled, problem, err := b.registered()
+	b.user, b.version = user, version
+	return b, nil
+}
+
+// take 等待上一位执行器完成部署，超时后不抢占通道。
+func (b *bootService) take() error {
+	ctx, cancel := context.WithTimeout(context.Background(), handoffTimeout)
+	defer cancel()
+	release, err := claimDesktop(ctx, b.lease, 100*time.Millisecond)
+	if err == nil {
+		b.release = release
+	}
+	return err
+}
+
+// openWindows 普通窗口只查询服务。管理员接管后再读取配置，损坏时保留锁并进入受限恢复界面。
+func openWindows(version string, user configStore) (*agent.Agent, error) {
+	b, err := currentService(version, user)
+	if err != nil {
+		return nil, err
+	}
+	state, err := b.registered()
 	if err != nil {
 		return nil, fmt.Errorf("无法核对 Windows 开机部署服务: %w", err)
 	}
-	admin := token.IsElevated()
+	admin := windows.GetCurrentProcessToken().IsElevated()
 	var cfg agent.Config
+	var recovery bool
 	switch {
-	case !enabled:
-		cfg, err = user.load()
+	case !state.Enabled:
+		if cfg, err = user.load(); err != nil {
+			return nil, err
+		}
 	case admin:
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		if b.release, err = claimDesktop(ctx, b.lease, 100*time.Millisecond); err == nil {
-			cfg, err = b.load()
+		// 服务仍有登记但专用目录被移除时重建受限空目录，允许锁定后进入配置恢复界面。
+		if _, statErr := os.Lstat(b.store.dir); errors.Is(statErr, os.ErrNotExist) {
+			if err := b.createPrivateDir(); err != nil {
+				return nil, fmt.Errorf("无法恢复服务目录: %w", err)
+			}
+		}
+		if err = b.take(); err != nil {
+			return nil, err
+		}
+		if cfg, err = b.load(); err != nil {
+			recovery = true
+		} else if state.Outdated {
+			// 老服务没有版本标记，首次由管理员接管时一并迁移故障恢复设置。
+			if err = b.repair(context.Background()); err != nil {
+				state.Problem = "后台升级未完成，请在连接设置中修复服务。" + err.Error()
+			} else if current, e := b.registered(); e == nil {
+				state = current
+			}
 		}
 	}
-	if err != nil {
-		b.close()
-		return nil, err
-	}
 	a := agent.New(Machine{}, cfg, b.save, version, admin)
-	a.Startup = &agent.Startup{Enabled: enabled, Problem: problem, Change: b.change, Close: b.close}
+	a.Startup = &agent.Startup{ServiceState: state, Recovery: recovery, Check: b.registered, Change: b.change, Repair: b.repair, Load: b.load, Reset: b.reset, Close: b.close}
 	return a, nil
 }
 
@@ -182,25 +230,6 @@ func (b *bootService) createPrivateDir() error {
 	return windows.CreateDirectory(p, &sa)
 }
 
-// copyExecutable 只复制正在运行的程序，不复制用户目录、配置或外部依赖。
-func (b *bootService) copyExecutable() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	src, err := os.Open(exe)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	dst, err := os.OpenFile(b.executable(), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, src)
-	return errors.Join(err, dst.Close())
-}
-
 // install 桌面先占有通道，服务启动后只待命。失败时撤销本次创建的资源。
 func (b *bootService) install(ctx context.Context, m *mgr.Mgr, cfg agent.Config) (err error) {
 	if err = b.createPrivateDir(); err != nil {
@@ -216,7 +245,11 @@ func (b *bootService) install(ctx context.Context, m *mgr.Mgr, cfg agent.Config)
 	if b.release, err = claimDesktop(ctx, b.lease, 100*time.Millisecond); err != nil {
 		return err
 	}
-	if err = b.copyExecutable(); err != nil {
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	if err = copyProgram(exe, b.executable()); err != nil {
 		return fmt.Errorf("复制服务程序失败: %w", err)
 	}
 	if err = b.store.save(cfg); err != nil {
@@ -225,14 +258,14 @@ func (b *bootService) install(ctx context.Context, m *mgr.Mgr, cfg agent.Config)
 	service, err := m.CreateService(b.name, b.executable(), mgr.Config{
 		StartType: mgr.StartAutomatic, ErrorControl: mgr.ErrorNormal,
 		DisplayName: "ANSSL 证书自动部署 (" + b.name[len(servicePrefix):len(servicePrefix)+8] + ")",
-		Description: "Windows 启动后接收 ANSSL 已授权的 IIS 和计算机证书库部署任务。",
+		Description: serviceDescription + b.version,
 	}, serviceArg)
 	if err != nil {
 		return fmt.Errorf("无法注册开机部署服务: %w", err)
 	}
 	defer service.Close()
-	if err = service.Start(); err == nil {
-		err = waitForState(ctx, service, svc.Running)
+	if err = b.configureRecovery(service); err == nil {
+		err = startService(ctx, service)
 	}
 	if err != nil {
 		// 即使窗口在安装时关闭，也要等 SCM 撤销登记，不能留下可以抢占任务的副本。
@@ -244,6 +277,7 @@ func (b *bootService) install(ctx context.Context, m *mgr.Mgr, cfg agent.Config)
 			keep = true
 			return fmt.Errorf("服务启动失败且未能撤销登记，请关闭开机自动部署后重试: %w", removeErr)
 		}
+		_ = eventlog.Remove(b.name)
 		return fmt.Errorf("开机部署服务启动失败: %w", err)
 	}
 	keep = true
@@ -286,15 +320,13 @@ func (b *bootService) uninstall(ctx context.Context, m *mgr.Mgr, cfg agent.Confi
 	if err = b.user.save(cfg); err != nil {
 		return errors.New("无法保存回当前用户，已保留开机部署服务")
 	}
-	if _, err = service.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
+	if err = stopService(ctx, service); err != nil {
 		return fmt.Errorf("停止开机部署服务失败: %w", err)
-	}
-	if err = waitForState(ctx, service, svc.Stopped); err != nil {
-		return err
 	}
 	if err = service.Delete(); err != nil {
 		return fmt.Errorf("移除开机部署服务失败: %w", err)
 	}
+	_ = eventlog.Remove(b.name)
 	b.close()
 	if err := b.cleanup(); err != nil {
 		return fmt.Errorf("开机自动部署已关闭，但未能完全清理服务目录: %w", err)

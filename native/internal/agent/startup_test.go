@@ -39,7 +39,7 @@ func TestStartupSwitch(t *testing.T) {
 			}
 			a := New(nil, input, nil, "test", tc.admin)
 			called := false
-			a.Startup = &Startup{Enabled: tc.initial, Change: func(_ context.Context, on bool, current Config) (bool, error) {
+			a.Startup = &Startup{ServiceState: ServiceState{Enabled: tc.initial}, Change: func(_ context.Context, on bool, current Config) (bool, error) {
 				if called || on != tc.enable || current.Key != cfg.Key || current.Allowed["site"] != "original" {
 					t.Fatal("服务参数与确认时配置不匹配")
 				}
@@ -71,5 +71,69 @@ func TestStartupSwitch(t *testing.T) {
 				t.Fatalf("开关状态错误，调用 %v，生效 %v，错误 %q", called, s.StartupEnabled, s.Error)
 			}
 		})
+	}
+}
+
+// TestStartupMaintenance 确保服务状态轮询和修复不变更账号，并验证受限恢复模式的退出条件。
+func TestStartupMaintenance(t *testing.T) {
+	a, _ := testAgent()
+	state := ServiceState{Enabled: true, Version: "0.1.0"}
+	checks, repairs := 0, 0
+	a.Startup = &Startup{ServiceState: state, Check: func() (ServiceState, error) {
+		checks++
+		return state, nil
+	}, Repair: func(context.Context) error {
+		repairs++
+		state.Problem = ""
+		state.Version = "0.2.0"
+		return nil
+	}}
+	state.Problem = "服务已退出"
+	a.PollStartup()
+	status := a.Handle(t.Context(), Request{Action: "status"})
+	if checks != 1 || status.StartupProblem == "" || status.StartupVersion != "0.1.0" {
+		t.Fatal("未检测到服务异常")
+	}
+	a.write.Lock()
+	a.PollStartup()
+	r := a.Handle(t.Context(), Request{Action: "repairStartup"})
+	a.write.Unlock()
+	if repairs != 0 || checks != 1 || r.Error == "" {
+		t.Fatal("维护与部署并发")
+	}
+	r = a.Handle(t.Context(), Request{Action: "repairStartup"})
+	if repairs != 1 || r.Error != "" || r.ID != status.ID || r.StartupProblem != "" || r.StartupVersion != "0.2.0" {
+		t.Fatal("服务未成功恢复")
+	}
+	a.elevated = false
+	if s := a.Handle(t.Context(), Request{Action: "repairStartup"}); s.Error == "" || repairs != 1 {
+		t.Fatal("普通窗口可修复服务")
+	}
+}
+
+// TestRecoveryMode 配置损坏时禁止覆盖、验证新账号或静默移除服务。恢复后拒绝过期重置请求。
+func TestRecoveryMode(t *testing.T) {
+	worker := New(nil, Config{}, nil, "test", true)
+	resets := 0
+	worker.Startup = &Startup{
+		ServiceState: ServiceState{Enabled: true}, Recovery: true,
+		Load:  func() (Config, error) { return Config{}, errors.New("仍不可读") },
+		Reset: func(context.Context) (bool, error) { resets++; return true, errors.New("备份失败") },
+	}
+	for _, action := range []string{"disableStartup", "enableStartup", "connect", "repairStartup", "import", "retryStartup", "resetStartup"} {
+		s := worker.Handle(t.Context(), Request{Action: action})
+		if !s.StartupEnabled || !s.StartupRecovery || s.Error == "" {
+			t.Fatal("恢复模式被提前解除", action)
+		}
+	}
+	worker.Startup.Load = func() (Config, error) {
+		return Config{ID: "restored", Key: "test", Allowed: map[string]string{"store": ""}}, nil
+	}
+	s := worker.Handle(t.Context(), Request{Action: "retryStartup"})
+	if s.Error != "" || s.ID != "restored" || s.StartupRecovery || len(s.Allowed) != 1 {
+		t.Fatal("未重新载入服务身份和授权")
+	}
+	if s := worker.Handle(t.Context(), Request{Action: "resetStartup"}); s.Error == "" || resets != 1 {
+		t.Fatal("过期确认触发重置")
 	}
 }

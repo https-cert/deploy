@@ -156,8 +156,13 @@ type fakeMachine struct {
 	mode  string   // mode 决定故障类型。
 }
 
-// List 返回可独立修改的快照。
-func (m *fakeMachine) List(context.Context) ([]Binding, error) { return []Binding{m.b}, nil }
+// List 返回可独立修改的快照，可分别模拟回滚前、回滚后的读取失败。
+func (m *fakeMachine) List(context.Context) ([]Binding, error) {
+	if m.mode == "unreadable" && len(m.calls) == 3 || m.mode == "recheck" && len(m.calls) == 4 {
+		return nil, errors.New("IIS 暂时不可读")
+	}
+	return []Binding{m.b}, nil
+}
 
 // Import 只记录目标证书库。
 func (m *fakeMachine) Import(_ context.Context, name string, _ *Bundle) error {
@@ -169,6 +174,9 @@ func (m *fakeMachine) Import(_ context.Context, name string, _ *Bundle) error {
 func (m *fakeMachine) Switch(_ context.Context, b Binding, hash string) error {
 	if m.b.Hash != b.Hash {
 		return errors.New("stale")
+	}
+	if m.mode == "rollbackFailed" && len(m.calls) == 3 {
+		return errors.New("回滚写入失败")
 	}
 	m.b.Hash = hash
 	m.calls = append(m.calls, "switch")
@@ -192,33 +200,50 @@ func TestDeploy(t *testing.T) {
 	mat, v, roots := testBundle(t)
 	b := testSite()
 	target := openapi.Target{Kind: "iis", Ref: b.Ref}
-	for _, mode := range []string{"", "rollback", "foreign"} {
+	for _, mode := range []string{"", "rollback", "foreign", "unreadable", "rollbackFailed", "recheck"} {
 		m := &fakeMachine{b: b, mode: mode}
-		installed, err := Deploy(t.Context(), m, target, mat, v, b.Hash, roots)
+		installed, err := Deploy(t.Context(), m, target, mat, v, b.Hash, roots, nil)
 		switch mode {
 		case "":
 			if err != nil || m.b.Hash != installed.Hash || installed.Store != "My" || !slices.Equal(m.calls, []string{"import My", "switch", "verify"}) {
 				t.Fatalf("部署失败 %v %v", m.calls, err)
 			}
 			m.calls = nil
-			if _, err = Deploy(t.Context(), m, target, mat, v, installed.Hash, roots); err != nil || !slices.Equal(m.calls, []string{"verify"}) {
+			if _, err = Deploy(t.Context(), m, target, mat, v, installed.Hash, roots, nil); err != nil || !slices.Equal(m.calls, []string{"verify"}) {
 				t.Fatal("重复部署写入了系统")
 			}
+			if _, err = Deploy(t.Context(), m, target, mat, v, b.Hash, roots, nil); err == nil || len(m.calls) != 1 {
+				t.Fatal("手动更换为同一张证书时跳过了授权检查")
+			}
 		case "rollback":
-			if err == nil || m.b.Hash != b.Hash || len(m.calls) != 4 {
+			if err == nil || errors.Is(err, ErrIISUnconfirmed) || m.b.Hash != b.Hash || len(m.calls) != 4 {
 				t.Fatal("未恢复原证书")
 			}
 		case "foreign":
-			if err == nil || m.b.Hash != strings.Repeat("C", 40) || len(m.calls) != 3 {
+			if err == nil || errors.Is(err, ErrIISUnconfirmed) || m.b.Hash != strings.Repeat("C", 40) || len(m.calls) != 3 {
 				t.Fatal("错误覆盖了第三方改动")
+			}
+		case "unreadable", "rollbackFailed", "recheck":
+			if !errors.Is(err, ErrIISUnconfirmed) {
+				t.Fatalf("未标记需要继续核验的部署 %s %v", mode, err)
 			}
 		}
 	}
 	m := &fakeMachine{b: b}
-	if _, err := Deploy(t.Context(), m, target, mat, v, "stale", roots); err == nil || len(m.calls) > 0 {
+	if _, err := Deploy(t.Context(), m, target, mat, v, "stale", roots, nil); err == nil || len(m.calls) > 0 {
 		t.Fatal("过期授权触发了写入")
 	}
-	if _, err := Deploy(t.Context(), m, openapi.Target{Kind: "store"}, mat, v, "", roots); err != nil || !slices.Equal(m.calls, []string{"import My"}) {
+	// 预写失败必须发生在导入和切换之前，避免产生无法跟踪的系统变更。
+	failStage := func(before Binding, next Identity, leaf []byte) error {
+		if before.Ref != b.Ref || next.Hash == b.Hash || len(leaf) == 0 {
+			t.Fatal("预写信息不完整")
+		}
+		return errors.New("模拟磁盘已满")
+	}
+	if _, err := Deploy(t.Context(), m, target, mat, v, b.Hash, roots, failStage); err == nil || len(m.calls) > 0 {
+		t.Fatal("状态目录不可写时仍然执行了部署")
+	}
+	if _, err := Deploy(t.Context(), m, openapi.Target{Kind: "store"}, mat, v, "", roots, failStage); err != nil || !slices.Equal(m.calls, []string{"import My"}) {
 		t.Fatalf("证书库导入意外操作 IIS %v", err)
 	}
 }

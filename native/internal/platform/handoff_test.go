@@ -34,11 +34,20 @@ func TestServiceHandoff(t *testing.T) {
 		defer stop()
 		try := memoryLeases()
 		starts, finishes := 0, 0
-		run := func(ctx context.Context) error {
+		run := func(ctx context.Context, handoff <-chan struct{}) error {
 			starts++
-			<-ctx.Done()
-			// 模拟已执行的部署仍需更新指纹和落盘。
-			time.Sleep(500 * time.Millisecond)
+			select {
+			case <-handoff:
+				// 模拟正在做 TLS 校验，此处取消会导致 IIS 恢复旧证书。
+				time.Sleep(500 * time.Millisecond)
+				if ctx.Err() != nil {
+					t.Error("桌面接管中断了在途任务")
+				}
+			case <-ctx.Done():
+				if starts == 1 {
+					t.Error("首次接管错误地取消了后台执行器")
+				}
+			}
 			finishes++
 			return nil
 		}
@@ -98,7 +107,7 @@ func TestServiceLeaseFailure(t *testing.T) {
 	denied := errors.New("模拟目录不可写")
 	err = serveBackground(t.Context(), func(string) (io.Closer, error) {
 		return nil, denied
-	}, time.Second, func(context.Context) error {
+	}, time.Second, func(context.Context, <-chan struct{}) error {
 		t.Error("未获取通道即开始工作")
 		return nil
 	})

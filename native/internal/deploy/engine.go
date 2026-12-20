@@ -185,8 +185,14 @@ func Find(ctx context.Context, m Machine, ref string) (Binding, error) {
 	return Binding{}, errors.New("IIS 绑定已改变或不存在，请重新授权")
 }
 
+// StageIIS 在任何系统写入前记录已验证的旧绑定和新证书，不向记录层传递私钥。
+type StageIIS func(Binding, Identity, []byte) error
+
+// ErrIISUnconfirmed 表示切换后无法确认是否恢复旧绑定，调用方必须保留预写记录供后续核对。
+var ErrIISUnconfirmed = errors.New("无法确认 IIS 最终绑定，请检查站点")
+
 // Deploy 串行调用。expectedHash 非空时必须与授权时或上次成功部署后的指纹匹配。
-func Deploy(ctx context.Context, m Machine, target openapi.Target, material openapi.Material, version, expectedHash string, roots *x509.CertPool) (Identity, error) {
+func Deploy(ctx context.Context, m Machine, target openapi.Target, material openapi.Material, version, expectedHash string, roots *x509.CertPool, stage StageIIS) (Identity, error) {
 	b := Binding{Store: "My"}
 	var err error
 	switch target.Kind {
@@ -207,11 +213,17 @@ func Deploy(ctx context.Context, m Machine, target openapi.Target, material open
 		return Identity{}, err
 	}
 	result := Identity{Store: b.Store, Hash: bundle.Hash}
+	// 即使其他人刚好换成同一张证书，也不能把这次手动变更当作已授权的重复部署。
+	if expectedHash != "" && !strings.EqualFold(b.Hash, expectedHash) {
+		return Identity{}, errors.New("IIS 证书已被手动更换，请在本机重新授权")
+	}
 	if b.Hash == bundle.Hash {
 		return result, m.Verify(ctx, b, bundle.Leaf.Raw)
 	}
-	if expectedHash != "" && !strings.EqualFold(b.Hash, expectedHash) {
-		return Identity{}, errors.New("IIS 证书已被手动更换，请在本机重新授权")
+	if target.Kind == "iis" && stage != nil {
+		if err := stage(b, result, bundle.Leaf.Raw); err != nil {
+			return Identity{}, err
+		}
 	}
 	if err = m.Import(ctx, b.Store, bundle); err != nil {
 		return Identity{}, err
@@ -231,7 +243,7 @@ func Deploy(ctx context.Context, m Machine, target openapi.Target, material open
 	defer cancel()
 	current, check := Find(rollback, m, b.Ref)
 	if check != nil {
-		return Identity{}, fmt.Errorf("%w，无法确认 IIS 状态，请人工检查", err)
+		return Identity{}, fmt.Errorf("%w，%w", err, ErrIISUnconfirmed)
 	}
 	if current.Hash == b.Hash {
 		return Identity{}, fmt.Errorf("%w，原证书仍在使用", err)
@@ -240,11 +252,11 @@ func Deploy(ctx context.Context, m Machine, target openapi.Target, material open
 		return Identity{}, fmt.Errorf("%w，绑定又被修改，已停止回滚", err)
 	}
 	if m.Switch(rollback, current, b.Hash) != nil {
-		return Identity{}, fmt.Errorf("%w，回滚失败，请人工检查 IIS", err)
+		return Identity{}, fmt.Errorf("%w，回滚失败，%w", err, ErrIISUnconfirmed)
 	}
 	restored, e := Find(rollback, m, b.Ref)
 	if e != nil || restored.Hash != b.Hash {
-		return Identity{}, fmt.Errorf("%w，回滚结果无法确认", err)
+		return Identity{}, fmt.Errorf("%w，已尝试回滚，%w", err, ErrIISUnconfirmed)
 	}
 	return Identity{}, fmt.Errorf("%w，已恢复原绑定", err)
 }

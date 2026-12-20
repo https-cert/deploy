@@ -76,7 +76,7 @@ func (a *app) manageToolbar(snap *agent.Snapshot, cert openapi.Certificate, key 
 		if len(r.Targets) == 0 {
 			status = "待添加目标"
 		}
-		ui.Text(fmt.Sprintf("%d 个目标 · %s", len(r.Targets), status)).Style(muted, stretch, single).TooltipTruncated()
+		ui.Textf("%d 个目标 · %s", len(r.Targets), status).Style(muted, stretch, single).TooltipTruncated()
 		candidate := availableDestination(snap, r, items)
 		only := a.linkedOnly.Peek()
 		if len(r.Targets) > 0 && cert.Key != "" && (!only || candidate >= 0) {

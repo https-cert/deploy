@@ -16,9 +16,17 @@ import (
 
 const serviceArg = "--deployment-service"
 
-// RunService 只让服务管理器启动安装目录内的后台副本，桌面入口不能借此执行部署。
+// RunService 在桌面单实例锁之前处理安装器维护命令和 SCM 服务启动命令。
 func RunService(args []string, version string) (bool, error) {
-	if len(args) != 1 || args[0] != serviceArg {
+	if len(args) != 1 {
+		return false, nil
+	}
+	switch args[0] {
+	case checkUpgrade, syncService, checkRemoval, removeService:
+		return true, runInstaller(args[0], version)
+	case serviceArg:
+		// 服务本体仍须核对安装路径，并由 Windows SCM 连接。
+	default:
 		return false, nil
 	}
 	exe, err := os.Executable()
@@ -66,12 +74,13 @@ func (b *bootService) load() (agent.Config, error) {
 }
 
 // run 只有通道所有者可以读取和写入当前授权、证书指纹与部署记录。
-func (s *deploymentService) run(ctx context.Context) error {
+func (s *deploymentService) run(ctx context.Context, handoff <-chan struct{}) error {
 	cfg, err := s.boot.load()
 	if err != nil {
 		return err
 	}
 	worker := agent.New(Machine{}, cfg, s.boot.store.save, s.version, true)
+	worker.Handoff = handoff
 	worker.Run(ctx)
 	return nil
 }
@@ -80,6 +89,7 @@ func (s *deploymentService) run(ctx context.Context) error {
 func (s *deploymentService) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending, WaitHint: 10000}
 	if _, err := s.boot.load(); err != nil {
+		s.boot.logFailure(1, "无法读取开机部署配置，请以管理员身份打开 ANSSL 并重新检测。")
 		return true, 1
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,6 +101,7 @@ func (s *deploymentService) Execute(_ []string, requests <-chan svc.ChangeReques
 	for {
 		select {
 		case <-done:
+			s.boot.logFailure(2, "后台部署执行器异常退出，请检查服务目录、配置和通道锁。")
 			return true, 2
 		case r := <-requests:
 			switch r.Cmd {

@@ -22,7 +22,7 @@ type keyService interface {
 	// Get 读取本应用的加密密钥。
 	Get(string) ([]byte, error)
 	// Set 只在首次保存且尚无密钥时写入系统密钥服务。
-	Set(string, []byte) error
+	Set(string, []byte, ...mygo.SecretOptions) error
 }
 
 // userCipher 将配置保护绑定至当前系统账号，认证失败时不覆盖旧密文。

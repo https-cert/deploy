@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -17,14 +18,15 @@ import (
 
 // Config 按系统账号隔离。Windows 使用 DPAPI，macOS 和 Linux 由系统密钥服务保护。
 type Config struct {
-	FileRules      []FileRule        `json:",omitempty"` // FileRules 是用户明确启用的目录续签任务，与网页端 Windows 规则互不覆盖。
-	LocalOnly      bool              `json:",omitempty"` // LocalOnly 标识从未配置账号时保存的本机操作记录。
-	Installed      []Receipt         `json:",omitempty"` // Installed 按指纹记录当前密钥下最近成功的部署。
-	RefreshMinutes int               // RefreshMinutes 是云端列表的定时刷新间隔，零代表仅按需刷新。
-	ID             string            // ID 首次配置时生成，重启保持不变。
-	Key            string            // Key 是经校验的 ANSSL 凭据。
-	Allowed        map[string]string // Allowed 只记录本地授权和最后确认的 Windows 指纹，不复制云端规则。
-	Events         []string          // Events 是最近的脱敏执行记录。
+	PendingIIS     map[string]iisChange `json:",omitempty"` // PendingIIS 仅保留待核验的 IIS 切换，按绑定分别恢复。
+	FileRules      []FileRule           `json:",omitempty"` // FileRules 是用户明确启用的目录续签任务，与网页端 Windows 规则互不覆盖。
+	LocalOnly      bool                 `json:",omitempty"` // LocalOnly 标识从未配置账号时保存的本机操作记录。
+	Installed      []Receipt            `json:",omitempty"` // Installed 按指纹记录当前密钥下最近成功的部署。
+	RefreshMinutes int                  // RefreshMinutes 是云端列表的定时刷新间隔，零代表仅按需刷新。
+	ID             string               // ID 首次配置时生成，重启保持不变。
+	Key            string               // Key 是经校验的 ANSSL 凭据。
+	Allowed        map[string]string    // Allowed 只记录本地授权和最后确认的 Windows 指纹，不复制云端规则。
+	Events         []string             // Events 是最近的脱敏执行记录。
 }
 
 // Request 表示桌面窗口提交给应用内执行器的一次操作。
@@ -44,36 +46,42 @@ type Request struct {
 
 // Snapshot 只包含界面需要的公开数据，不包含私钥和账号凭据。
 type Snapshot struct {
-	StartupProblem string                 // StartupProblem 是启动时发现的 Windows 服务异常。
-	StartupEnabled bool                   // StartupEnabled 表示此账号已注册 Windows 开机部署服务。
-	Directory      string                 // Directory 非空时代表文件部署平台，只使用当前用户目录。
-	Temporary      bool                   // Temporary 标识缺少密钥服务，只在本次运行保存配置。
-	FileRules      []FileRule             // FileRules 保留本机自动部署的版本与失败原因。
-	LastFileCheck  time.Time              // LastFileCheck 最近一次检查目录续签的时间。
-	FileProblem    string                 // FileProblem 是本次 OpenAPI 定时检查的整体错误。
-	DeviceDisabled bool                   // DeviceDisabled 是云端客户端开关，不能从 WebSocket 在线状态推断。
-	Local          *deploy.LocalInventory // Local 是本机公开证书和 IIS 组件清单，nil 表示尚未读取。
-	Installed      []Receipt              // Installed 是当前账号的本机部署凭据索引。
-	StoreWarning   string                 // StoreWarning 标明本机写入已生效，但未能保存操作记录。
-	RefreshMinutes int                    // RefreshMinutes 来自当前 Windows 用户已保存的偏好。
-	CertError      string                 // CertError 标记本次证书读取失败，不能将旧数据用于写入。
-	SiteError      string                 // SiteError 区分 IIS 查询失败与本机没有 HTTPS 绑定。
-	RuleError      string                 // RuleError 将规则同步故障与证书和本机查询分开。
-	ReadOnly       bool                   // ReadOnly 表示当前进程不能修改 IIS 和计算机证书库。
-	ID             string                 // ID 是当前用户的设备号。
-	Online         bool                   // Online 表示已收到服务端注册确认。
-	Status         string                 // Status 是连接状态说明。
-	Sites          []deploy.Binding       // Sites 是 IIS 绑定列表。
-	Allowed        map[string]string      // Allowed 标识用户已授权的本机资源和指纹。
-	Certs          []openapi.Certificate  // Certs 是可下载证书列表。
-	RulesLoaded    bool                   // RulesLoaded 仅在本次查询成功后允许编辑，失败不能作为空规则。
-	Rules          []openapi.Rule         // Rules 来自云端，断线时禁止编辑。
-	Events         []string               // Events 是最近部署记录。
-	Error          string                 // Error 为可展示的错误提示。
+	DeployProblem   string                 // DeployProblem 提醒用户有已生效但尚未持久化或核验的部署。
+	StartupProblem  string                 // StartupProblem 是最近一次核对到的 Windows 服务异常。
+	StartupVersion  string                 // StartupVersion 标明后台服务实际使用的客户端版本。
+	StartupRecovery bool                   // StartupRecovery 将配置损坏的管理员窗口限制在恢复界面。
+	StartupEnabled  bool                   // StartupEnabled 表示此账号已注册 Windows 开机部署服务。
+	Directory       string                 // Directory 非空时代表文件部署平台，只使用当前用户目录。
+	Temporary       bool                   // Temporary 标识缺少密钥服务，只在本次运行保存配置。
+	FileRules       []FileRule             // FileRules 保留本机自动部署的版本与失败原因。
+	LastFileCheck   time.Time              // LastFileCheck 最近一次检查目录续签的时间。
+	FileProblem     string                 // FileProblem 是本次 OpenAPI 定时检查的整体错误。
+	DeviceDisabled  bool                   // DeviceDisabled 是云端客户端开关，不能从 WebSocket 在线状态推断。
+	Local           *deploy.LocalInventory // Local 是本机公开证书和 IIS 组件清单，nil 表示尚未读取。
+	Installed       []Receipt              // Installed 是当前账号的本机部署凭据索引。
+	StoreWarning    string                 // StoreWarning 标明本机写入已生效，但未能保存操作记录。
+	RefreshMinutes  int                    // RefreshMinutes 来自当前 Windows 用户已保存的偏好。
+	CertError       string                 // CertError 标记本次证书读取失败，不能将旧数据用于写入。
+	SiteError       string                 // SiteError 区分 IIS 查询失败与本机没有 HTTPS 绑定。
+	RuleError       string                 // RuleError 将规则同步故障与证书和本机查询分开。
+	ReadOnly        bool                   // ReadOnly 表示当前进程不能修改 IIS 和计算机证书库。
+	ID              string                 // ID 是当前用户的设备号。
+	Online          bool                   // Online 表示已收到服务端注册确认。
+	Status          string                 // Status 是连接状态说明。
+	Sites           []deploy.Binding       // Sites 是 IIS 绑定列表。
+	Allowed         map[string]string      // Allowed 标识用户已授权的本机资源和指纹。
+	Certs           []openapi.Certificate  // Certs 是可下载证书列表。
+	RulesLoaded     bool                   // RulesLoaded 仅在本次查询成功后允许编辑，失败不能作为空规则。
+	Rules           []openapi.Rule         // Rules 来自云端，断线时禁止编辑。
+	Events          []string               // Events 是最近部署记录。
+	Error           string                 // Error 为可展示的错误提示。
 }
 
 // Agent 在桌面进程中运行 Windows 任务通道或文件续签检查，隐藏窗口不影响任务。
 type Agent struct {
+	Handoff        <-chan struct{}    // Handoff 由服务在桌面请求接管时关闭，普通客户端保持 nil。
+	draining       bool               // draining 受 mu 保护，进入交接后不再登记任务。
+	inflight       sync.WaitGroup     // inflight 覆盖任务执行、状态持久化和结果上报。
 	Startup        *Startup           // Startup 由 Windows 平台在第一次读取快照前绑定。
 	Temporary      bool               // Temporary 只在平台初始化期间设置，不允许运行时改变存储模式。
 	fileCheck      time.Time          // fileCheck 受 mu 保护，记录上一次本机规则检查时间。
@@ -85,6 +93,7 @@ type Agent struct {
 	mu             sync.Mutex         // mu 保护快速快照和连接状态。
 	write          sync.Mutex         // write 防止手动、远程部署与授权变更交错。
 	config         Config             // config 是当前用户的私有配置。
+	unsaved        bool               // unsaved 只用于系统已经完成写入、但本机记录暂未保存的部署。
 	accountVersion uint64             // accountVersion 在更换凭据后阻止旧账号的待确认导入。
 	online         bool               // online 反映 Windows 通道注册或文件平台上次 OpenAPI 查询状态。
 	status         string             // status 只含脱敏连接信息。
@@ -117,13 +126,21 @@ func (a *Agent) snapshot() (Config, Snapshot) {
 	defer a.mu.Unlock()
 	c := a.config
 	c.Allowed = cloneAllowed(c.Allowed)
+	c.PendingIIS = maps.Clone(c.PendingIIS)
 	c.Events = slices.Clone(c.Events)
 	c.Installed = slices.Clone(c.Installed)
 	c.FileRules = slices.Clone(c.FileRules)
 	s := Snapshot{Installed: c.Installed, RefreshMinutes: c.RefreshMinutes, ReadOnly: !a.elevated, ID: c.ID, Allowed: c.Allowed, Online: a.online, Status: a.status, Events: c.Events}
+	if a.unsaved {
+		s.DeployProblem = errDeploymentRecord.Error()
+	} else if len(c.PendingIIS) != 0 {
+		s.DeployProblem = "正在核对上次 IIS 部署。若持续未完成，请检查本机绑定和 TLS 握手。"
+	}
 	if a.Startup != nil {
 		s.StartupEnabled = a.Startup.Enabled
 		s.StartupProblem = a.Startup.Problem
+		s.StartupVersion = a.Startup.Version
+		s.StartupRecovery = a.Startup.Recovery
 	}
 	if files, ok := a.Machine.(fileMachine); ok {
 		s.Directory = files.Directory()
@@ -147,13 +164,18 @@ func cloneAllowed(source map[string]string) map[string]string {
 	return m
 }
 
-// commit 在持有 write 锁时保存配置和有限的脱敏日志。
-func (a *Agent) commit(c Config, event string) error {
-	c.LocalOnly = c.ID == "" && c.Key == ""
+// addEvent 统一限制本机部署和恢复记录的数量。
+func (c *Config) addEvent(event string) {
 	if event != "" {
 		c.Events = append([]string{time.Now().Format("01-02 15:04:05") + "   " + event}, c.Events...)
 		c.Events = c.Events[:min(100, len(c.Events))]
 	}
+}
+
+// commit 在持有 write 锁时保存配置和有限的脱敏日志。
+func (a *Agent) commit(c Config, event string) error {
+	c.LocalOnly = c.ID == "" && c.Key == ""
+	c.addEvent(event)
 	if a.Save == nil || a.Save(c) != nil {
 		return errors.New("本机状态保存失败，请检查当前用户的数据目录")
 	}
@@ -165,6 +187,7 @@ func (a *Agent) commit(c Config, event string) error {
 		a.fileCheck, a.fileProblem = time.Time{}, ""
 	}
 	a.config = c
+	a.unsaved = false
 	a.mu.Unlock()
 	return nil
 }
@@ -240,6 +263,10 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 		defer r.Import.Discard()
 	}
 	c, s := a.snapshot()
+	if s.StartupRecovery && r.Action != "status" && r.Action != "retryStartup" && r.Action != "resetStartup" {
+		s.Error = "请先恢复开机部署配置"
+		return s
+	}
 	// 窗口隐藏按钮之外，执行器也必须独立核验当前权限。
 	if !a.elevated {
 		// 后台服务持有配置时，普通窗口只做本机查看，不能用旧凭据另建连接。
@@ -275,8 +302,8 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 	switch r.Action {
 	case "status":
 		return s
-	case "enableStartup", "disableStartup":
-		err = a.changeStartup(ctx, r.Action == "enableStartup")
+	case "enableStartup", "disableStartup", "retryStartup", "repairStartup", "resetStartup":
+		err = a.changeStartup(ctx, r.Action)
 	case "preferences":
 		a.write.Lock()
 		defer a.write.Unlock()
@@ -335,6 +362,7 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 			}
 			if c.Key != key {
 				c.Allowed = map[string]string{}
+				c.PendingIIS = nil
 				c.FileRules = nil
 				// 手动从文件导入的副本属于本机，不能随云端身份变化而失去来源。
 				c.Installed = slices.DeleteFunc(c.Installed, func(receipt Receipt) bool { return receipt.CertKey != "" })
@@ -363,6 +391,7 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 		}
 		if r.Action == "deny" {
 			delete(c.Allowed, ref)
+			delete(c.PendingIIS, ref)
 			err = a.commit(c, "已撤销本机授权 · "+ref[:min(len(ref), 12)])
 			break
 		}
@@ -377,6 +406,7 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 				break
 			}
 			c.Allowed[ref] = b.Hash
+			delete(c.PendingIIS, ref)
 		} else {
 			c.Allowed[ref] = ""
 		}
@@ -413,7 +443,7 @@ func (a *Agent) Handle(ctx context.Context, r Request) (s Snapshot) {
 	if r.Action != "refresh" && r.Action != "local" && r.Action != "rules" {
 		_, s = a.snapshot()
 	}
-	if errors.Is(err, errStoreRecord) {
+	if errors.Is(err, errStoreRecord) || errors.Is(err, errDeploymentRecord) {
 		s.StoreWarning = err.Error()
 	} else if err != nil {
 		s.Error = err.Error()
@@ -435,6 +465,13 @@ func (a *Agent) execute(ctx context.Context, key string, t openapi.Target, certK
 	if key == "" || key != c.Key || ref == "" || !openapi.ValidKey(certKey) {
 		return errors.New("账号或目标已变化")
 	}
+	if _, pending := c.PendingIIS[ref]; pending {
+		a.reconcileIIS(ctx, ref)
+		c, _ = a.snapshot()
+		if _, pending = c.PendingIIS[ref]; pending {
+			return errPendingIIS
+		}
+	}
 	expected, allowed := c.Allowed[ref]
 	if version != "" && !allowed {
 		return errors.New("此目标尚未获得本机管理员授权")
@@ -455,18 +492,28 @@ func (a *Agent) execute(ctx context.Context, key string, t openapi.Target, certK
 		material, err = api.Download(ctx, certKey)
 	}
 	var installed deploy.Identity
+	advance := allowed && t.Kind == "iis" && (version != "" || c.Allowed[ref] == seen)
 	if err == nil {
-		installed, err = deploy.Deploy(ctx, a.Machine, t, material, version, expected, nil)
+		var stage deploy.StageIIS
+		if advance {
+			stage = a.stageIIS(certKey)
+		}
+		installed, err = deploy.Deploy(ctx, a.Machine, t, material, version, expected, nil, stage)
 	}
+	// c 是预写之前的独立快照。成功或明确失败后，最终提交同时移除本次待核验记录。
 	event := fmt.Sprintf("%s · %s · %s", source, certKey, ref[:min(len(ref), 12)])
 	if err != nil {
+		// 切换可能已生效。保留预写的指纹和叶证书，等待确认绑定和 TLS 握手后再推进授权。
+		if errors.Is(err, deploy.ErrIISUnconfirmed) {
+			c, _ = a.snapshot()
+		}
 		return errors.Join(err, a.commit(c, event+" · "+err.Error()))
 	}
-	if allowed && t.Kind == "iis" && (version != "" || c.Allowed[ref] == seen) {
+	if advance {
 		c.Allowed[ref] = installed.Hash
 	}
 	c.remember(installed, certKey, time.Now())
-	return a.commit(c, event+" · 部署成功")
+	return a.saveDeployment(c, event+" · 部署成功")
 }
 
 var errBusy = errors.New("正在执行其他部署，请稍后再试")

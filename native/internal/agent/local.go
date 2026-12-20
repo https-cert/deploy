@@ -20,7 +20,7 @@ func (c Config) ValidIdentity() bool {
 	if !c.LocalOnly {
 		return c.ID != "" && c.Key != ""
 	}
-	return c.ID == "" && c.Key == "" && len(c.Allowed) == 0 && len(c.FileRules) == 0 && c.RefreshMinutes == 0 &&
+	return c.ID == "" && c.Key == "" && len(c.Allowed) == 0 && len(c.FileRules) == 0 && len(c.PendingIIS) == 0 && c.RefreshMinutes == 0 &&
 		!slices.ContainsFunc(c.Installed, func(r Receipt) bool { return r.CertKey != "" })
 }
 

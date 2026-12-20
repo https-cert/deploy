@@ -72,7 +72,9 @@ func (a *app) navItem(name string, icon *ui.SVG, compact *ui.Signal[bool]) {
 			return name
 		}
 		return ""
-	}).TooltipPlacement(ui.Placement{Side: ui.SideRight, Align: s.Center, Offset: 8}).Disabled(a.unavailable != "").OnClick(func() { a.navigate(name) }).Style(flat,
+	}).TooltipPlacement(ui.Placement{Side: ui.SideRight, Align: s.Center, Offset: 8}).Disabled(func() bool {
+		return a.state.Get().StartupRecovery || a.unavailable != ""
+	}).OnClick(func() { a.navigate(name) }).Style(flat,
 		s.Width(s.Fill), s.Height(42), s.Justify(s.Start), s.Padding(0, 13), s.Gap(11), s.Radius(8), s.FontSize(14), s.TextColor(faint),
 		s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(ink)),
 		s.Checked(s.Background(s.Palette.Accent), s.TextColor(s.Palette.AccentText), s.FontWeight(s.Semibold))).Children(func() {
@@ -88,7 +90,7 @@ func (a *app) sidebarStatus(compact *ui.Signal[bool]) {
 			snap := a.state.Get()
 			text, color, icon := "未连接", faint, alertIcon
 			switch {
-			case snap.StartupProblem != "":
+			case snap.StartupProblem != "" || snap.StartupRecovery:
 				text, color, icon = "开机部署异常", amber, alertIcon
 			case snap.StartupEnabled && snap.ReadOnly:
 				text, color, icon = "已启用开机部署", accent, serverIcon

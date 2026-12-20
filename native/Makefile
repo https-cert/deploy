@@ -29,6 +29,7 @@ build-linux:
 
 # 测试使用临时文件、回环服务和内存证书库，不依赖真实账号或 IIS。
 test:
+	go mod tidy -diff
 	CGO_ENABLED=0 go test ./...
 
 race:

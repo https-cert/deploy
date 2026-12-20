@@ -32,7 +32,7 @@ func (a *app) cloudInput() {
 			default:
 				ui.Column().Style(stretch, s.Gap(4)).Children(func() {
 					if cert == nil {
-						ui.Text(fmt.Sprintf("可选择 %d 张云端证书", len(snap.Certs))).Style(muted)
+						ui.Textf("可选择 %d 张云端证书", len(snap.Certs)).Style(muted)
 						return
 					}
 					ui.Text(cert.Domain).Style(single, bold).TruncateMiddle().TooltipTruncated()

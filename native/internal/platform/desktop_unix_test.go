@@ -33,7 +33,7 @@ func (m *memoryKeys) Get(name string) ([]byte, error) {
 }
 
 // Set 只接受应用约定的配置加密密钥。
-func (m *memoryKeys) Set(name string, key []byte) error {
+func (m *memoryKeys) Set(name string, key []byte, _ ...mygo.SecretOptions) error {
 	if m.err != nil || name != userKey || len(key) != 32 {
 		return errors.New("测试密钥服务拒绝写入")
 	}

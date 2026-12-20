@@ -13,6 +13,31 @@ import (
 const configFile = "desktop.dat"
 const configDirectory = "ANSSL Desktop"
 
+// backup 只复制原始密文。配置已丢失时无需复制，权限异常或非常规文件必须阻止重置。
+func (s configStore) backup(dst string) error {
+	dir, err := s.openDir()
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	info, err := dir.Lstat(configFile)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("配置文件无效，已停止备份")
+	}
+	f, err := dir.Open(configFile)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return copyToFile(f, dst)
+}
+
 // configStore 把所有读写限制在当前用户的 ANSSL 目录内。测试使用临时目录及模拟的保护函数。
 type configStore struct {
 	dir     string                             // dir 是当前用户的数据或配置根目录。

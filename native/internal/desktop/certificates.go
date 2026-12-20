@@ -58,7 +58,7 @@ func (a *app) certificates() {
 					case snap.CertError != "":
 						ui.Text("正在显示上次同步结果，刷新成功后可部署").Style(caption, s.TextColor(amber))
 					case snap.Directory != "":
-						ui.Text(fmt.Sprintf("当前用户目录  ·  %d 条本机规则", len(snap.FileRules))).Style(caption)
+						ui.Textf("当前用户目录  ·  %d 条本机规则", len(snap.FileRules)).Style(caption)
 					case snap.ReadOnly:
 						ui.Text("查看模式").Style(caption)
 						ui.Button("以管理员身份重启").Style(flat, s.Height(24), s.Padding(0, 6)).Disabled(a.busy).OnClick(func() {
@@ -72,7 +72,7 @@ func (a *app) certificates() {
 					case snap.SiteError != "":
 						ui.Text("IIS 列表暂不可用").Style(caption, s.TextColor(amber))
 					default:
-						ui.Text(fmt.Sprintf("%s   ·   %d 个本机授权", iisState(snap), len(snap.Allowed))).Style(caption)
+						ui.Textf("%s   ·   %d 个本机授权", iisState(snap), len(snap.Allowed)).Style(caption)
 					}
 				})
 			})
@@ -123,7 +123,7 @@ func (a *app) certificateRow(r certRow) {
 			ui.Icon(globeIcon).Style(s.Width(16), s.Height(16), s.TextColor(faint), s.NoShrink(true))
 			ui.Text(c.Domain).Style(single, s.FontWeight(s.Medium), s.FontSize(14)).TruncateMiddle()
 			if n := len(r.names) - 1; n > 0 {
-				ui.Text(fmt.Sprintf("+%d", n)).Style(caption, s.NoShrink(true), s.TextColor(accent), s.FontWeight(s.Medium))
+				ui.Textf("+%d", n).Style(caption, s.NoShrink(true), s.TextColor(accent), s.FontWeight(s.Medium))
 			}
 		})
 		ui.Text(c.Algorithm).Style(muted, s.Width(76), single).TooltipTruncated()

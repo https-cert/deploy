@@ -8,12 +8,14 @@ on:
       - 'native/**'
       - 'pb/deployPB/**'
       - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/native.yml'
   pull_request:
     paths:
       - 'native/**'
       - 'pb/deployPB/**'
       - 'go.mod'
+      - 'go.sum'
       - '.github/workflows/native.yml'
   # 手动触发只提供构建预览，发布须由 native-v* 标签触发。
   workflow_dispatch:
@@ -50,6 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libgtk-4-1 libsecret-1-0 fonts-noto-cjk shellcheck
       - name: Test on the target OS
         run: |
+          go mod tidy -diff
           go mod verify
           CGO_ENABLED=0 go test -count=1 ./...
           if [[ "$RUNNER_OS" != Linux ]]; then go tool mygo vet .; fi

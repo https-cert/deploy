@@ -42,13 +42,32 @@ func (a *Agent) Run(ctx context.Context) {
 		a.runFileChecks(ctx)
 		return
 	}
+	if a.elevated {
+		a.retryRecords(ctx)
+		maintenance, stop := context.WithCancel(ctx)
+		var background sync.WaitGroup
+		background.Go(func() { a.monitorRecords(maintenance) })
+		defer func() { stop(); background.Wait() }()
+	}
+	a.runChannel(ctx, endpoint)
+}
+
+// runChannel 在交接期间保持唯一连接和读循环，避免已经写入 IIS 的任务因取消而回滚。
+func (a *Agent) runChannel(ctx context.Context, base string) {
 	delay := time.Second
 	for ctx.Err() == nil {
+		select {
+		case <-a.Handoff:
+			return
+		default:
+		}
 		c, _ := a.snapshot()
 		if c.Key == "" {
 			a.setStatus(false, "尚未配置 Access Key")
 			select {
 			case <-ctx.Done():
+				return
+			case <-a.Handoff:
 				return
 			case <-a.reload:
 				continue
@@ -58,10 +77,19 @@ func (a *Agent) Run(ctx context.Context) {
 		a.setStatus(false, "正在连接 ANSSL")
 		session, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
-		go func() { defer close(done); _ = a.session(session, c, endpoint) }()
+		go func() { defer close(done); _ = a.session(session, c, base) }()
 		reconnect := false
 		select {
 		case <-ctx.Done():
+		case <-a.Handoff:
+			// 与接单操作持同一把锁，确保 Wait 开始后不会再向空计数器 Add。
+			a.mu.Lock()
+			a.draining = true
+			a.mu.Unlock()
+			a.inflight.Wait()
+			stop()
+			<-done
+			return
 		case <-a.reload:
 			reconnect = true
 		case <-done:
@@ -79,11 +107,29 @@ func (a *Agent) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-a.Handoff:
+			return
 		case <-a.reload:
 		case <-time.After(delay):
 			delay = min(60*time.Second, delay*2)
 		}
 	}
+}
+
+// acceptRequest 在启动协程之前登记请求。接管信号已到但控制协程尚未调度时也不再接单。
+func (a *Agent) acceptRequest() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	select {
+	case <-a.Handoff:
+		return false
+	default:
+	}
+	if a.draining {
+		return false
+	}
+	a.inflight.Add(1)
+	return true
 }
 
 // registration 只声明 Windows 已实现的两项能力，不在心跳中上传网站清单。
@@ -186,7 +232,17 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 		}
 		select {
 		case jobs <- struct{}{}:
+			if !a.acceptRequest() {
+				<-jobs
+				if reply := executionReply(msg, errBusy); reply != nil {
+					if err := send(reply); err != nil {
+						return err
+					}
+				}
+				continue
+			}
 			active.Go(func() {
+				defer a.inflight.Done()
 				defer func() { <-jobs }()
 				work, stop := context.WithTimeout(ctx, 95*time.Second)
 				defer stop()
@@ -287,24 +343,40 @@ func (a *Agent) respond(ctx context.Context, session Config, msg *pb.DeploymentR
 	if session.Key != c.Key {
 		return nil
 	}
-	reply := &pb.DeploymentRequest{RequestId: msg.RequestId}
 	if req := msg.GetDiscoverRequest(); req != nil {
+		reply := &pb.DeploymentRequest{RequestId: msg.RequestId}
 		reply.Data = &pb.DeploymentRequest_DiscoverResponse{DiscoverResponse: &pb.DeploymentDiscoverResponse{Capability: a.discover(ctx, req.Selector, req.IncludeResources)}}
 		return reply
 	}
-	s := msg.GetTestRequest().GetSelector()
+	if req := msg.GetExecuteRequest(); req != nil {
+		return executionReply(msg, a.perform(ctx, c, req.Selector, req))
+	}
+	if req := msg.GetTestRequest(); req != nil {
+		return executionReply(msg, a.perform(ctx, c, req.Selector, nil))
+	}
+	return nil
+}
+
+// executionReply 在交接时给新任务返回可重试的忙碌状态，禁止继续查询或修改本机。
+func executionReply(msg *pb.DeploymentResponse, err error) *pb.DeploymentRequest {
+	reply := &pb.DeploymentRequest{RequestId: msg.RequestId}
+	if req := msg.GetDiscoverRequest(); req != nil {
+		capability := &pb.DeploymentCapability{Provider: req.Selector.GetProvider(), DeploymentType: req.Selector.GetDeploymentType(), ResourceStatus: pb.DeploymentResourceStatus_DEPLOYMENT_RESOURCE_STATUS_UNAVAILABLE}
+		reply.Data = &pb.DeploymentRequest_DiscoverResponse{DiscoverResponse: &pb.DeploymentDiscoverResponse{Capability: capability}}
+		return reply
+	}
 	req := msg.GetExecuteRequest()
-	if req != nil {
-		s = req.Selector
-	} else if msg.GetTestRequest() == nil {
+	if req == nil && msg.GetTestRequest() == nil {
 		return nil
 	}
 	result := &pb.DeploymentExecutionResult{Status: pb.DeploymentExecutionResult_STATUS_SUCCESS, Message: "操作成功"}
-	if err := a.perform(ctx, c, s, req); err != nil {
+	if errors.Is(err, errDeploymentRecord) {
+		result.Message = err.Error()
+	} else if err != nil {
 		result.Status = pb.DeploymentExecutionResult_STATUS_FAILED
 		result.Message = err.Error()
 		result.FailureKind = pb.FailureKind_FAILURE_KIND_LOCAL_PUBLISH
-		retry := errors.Is(err, errBusy) || errors.Is(err, context.DeadlineExceeded)
+		retry := errors.Is(err, errBusy) || errors.Is(err, errPendingIIS) || errors.Is(err, context.DeadlineExceeded)
 		var apiErr *openapi.Error
 		if errors.As(err, &apiErr) {
 			retry = apiErr.Code == 429 || apiErr.Code >= 500 && apiErr.Code < 600
@@ -315,9 +387,9 @@ func (a *Agent) respond(ctx context.Context, session Config, msg *pb.DeploymentR
 		}
 	}
 	if req != nil {
-		reply.Data = &pb.DeploymentRequest_ExecuteResponse{ExecuteResponse: &pb.DeploymentExecuteResponse{RequestId: msg.RequestId, Selector: s, Result: result}}
+		reply.Data = &pb.DeploymentRequest_ExecuteResponse{ExecuteResponse: &pb.DeploymentExecuteResponse{RequestId: msg.RequestId, Selector: req.Selector, Result: result}}
 	} else {
-		reply.Data = &pb.DeploymentRequest_TestResponse{TestResponse: &pb.DeploymentTestResponse{RequestId: msg.RequestId, Selector: s, Result: result}}
+		reply.Data = &pb.DeploymentRequest_TestResponse{TestResponse: &pb.DeploymentTestResponse{RequestId: msg.RequestId, Selector: msg.GetTestRequest().GetSelector(), Result: result}}
 	}
 	return reply
 }

@@ -125,7 +125,7 @@ func (a *app) modalOpen() bool {
 
 // navigate 不允许其他页面的按钮在确认期间改变操作对象。
 func (a *app) navigate(page string) {
-	if a.modalOpen() || a.unavailable != "" || page == a.page.Peek() && !a.associating.Peek() && !a.managing.Peek() {
+	if a.modalOpen() || a.unavailable != "" || a.state.Peek().StartupRecovery || page == a.page.Peek() && !a.associating.Peek() && !a.managing.Peek() {
 		return
 	}
 	a.clearDraft()
@@ -186,7 +186,7 @@ func (a *app) ask(title, text string, r agent.Request, fields ...dialogField) {
 func Run() error {
 	mygo.App.SetName("ANSSL")
 	version = cmp.Or(mygo.App.Version(), version)
-	// 服务仅接受 SCM 的启动请求，不能创建窗口、托盘、更新器或桌面单实例锁。
+	// SCM 和安装器维护命令不能创建窗口、托盘、更新器或桌面单实例锁。
 	if handled, err := platform.RunService(os.Args[1:], version); handled {
 		return err
 	}

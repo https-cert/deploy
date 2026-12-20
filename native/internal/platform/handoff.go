@@ -10,6 +10,9 @@ import (
 // tryLease 返回独占句柄。由系统在进程退出时回收，忙碌时返回 nil，不依赖 PID 或残留文件。
 type tryLease func(string) (io.Closer, error)
 
+// runBackground 将系统关机和桌面接管分开，接管只停止接收新任务。
+type runBackground func(ctx context.Context, handoff <-chan struct{}) error
+
 const (
 	desktopLease = "desktop.lock" // 管理员界面请求接管，服务在下次检查时主动让出。
 	channelLease = "channel.lock" // 从读取配置到所有部署任务退出期间只能有一个持有者。
@@ -45,7 +48,7 @@ func claimDesktop(ctx context.Context, try tryLease, interval time.Duration) (fu
 }
 
 // serveBackground 服务只在管理员窗口不持有通道时工作。每次接管都须重新读取配置。
-func serveBackground(ctx context.Context, try tryLease, interval time.Duration, run func(context.Context) error) error {
+func serveBackground(ctx context.Context, try tryLease, interval time.Duration, run runBackground) error {
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
 	for ctx.Err() == nil {
@@ -69,24 +72,24 @@ func serveBackground(ctx context.Context, try tryLease, interval time.Duration, 
 	return nil
 }
 
-// serveUntilHandoff 取消后等执行器完整退出，防止新窗口覆盖刚提交的 IIS 变更。
-func serveUntilHandoff(parent context.Context, try tryLease, ticks <-chan time.Time, run func(context.Context) error) error {
-	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	var done chan error
+// serveUntilHandoff 持有通道直至在途任务完成上报。关机仍由父上下文立即通知执行器。
+func serveUntilHandoff(ctx context.Context, try tryLease, ticks <-chan time.Time, run runBackground) error {
+	handoff := make(chan struct{})
+	done := make(chan error, 1)
+	started := false
 	for {
 		probe, err := try(desktopLease)
-		if err != nil || probe == nil || ctx.Err() != nil {
-			cancel()
-			if done != nil {
-				<-done
+		if err != nil || probe == nil {
+			if started {
+				close(handoff)
+				return errors.Join(err, <-done)
 			}
 			return err
 		}
 		probe.Close()
-		if done == nil {
-			done = make(chan error, 1)
-			go func() { done <- run(ctx) }()
+		if !started {
+			started = true
+			go func() { done <- run(ctx, handoff) }()
 		}
 		select {
 		case <-ctx.Done():
