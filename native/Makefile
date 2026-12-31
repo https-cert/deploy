@@ -109,6 +109,6 @@ acceptance: package
 			-ldflags "-s -w -X main.version=$$version -X main.portableSHA=$$portable -X main.desktopSHA=$$desktop -X main.platformSHA=$$platform" \
 			-o "$$dest/Check-Desktop-$$arch.exe" ./cmd/desktopcheck; \
 	done; \
-	cp scripts/Invoke-WindowsAcceptance.ps1 WINDOWS_OPERATIONS.md "$$dest/"; \
-	(cd "$$dest" && shasum -a 256 -- *.exe *.zip *.ps1 *.md > SHA256SUMS && shasum -a 256 -c SHA256SUMS); \
+	cp scripts/Invoke-WindowsAcceptance.ps1 "$$dest/"; \
+	(cd "$$dest" && shasum -a 256 -- *.exe *.zip *.ps1 > SHA256SUMS && shasum -a 256 -c SHA256SUMS); \
 	echo "Windows 验收目录 $$dest"

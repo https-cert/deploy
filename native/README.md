@@ -55,17 +55,17 @@ macOS 和 Linux 将证书链与未加密私钥保存在用户专属目录。请�
 
 在程序目录用 64 位 PowerShell 运行 `.\ANSSL.exe --manage help | ConvertFrom-Json` 查看命令。支持配置迁移、开机服务、健康检查、巡检、诊断导出、授权、单次部署和批量管理。服务管理及写入需使用原账号的管理员终端。输入由标准输入提供，输出为 JSON。
 
-已有独立 FTPS、非 IIS HTTP.sys 和 WinRM HTTPS 监听器可在隔离机通过 `endpoint-preview` 预览后逐次授权验证。`assess` 用于评估 IIS 扩展、其他 Windows 服务和文件部署，`renewal-check` 用于核对续签负责人、挑战清理和 CA 限流。使用方法、限制与实机检查见 [运维手册](WINDOWS_OPERATIONS.md)。
+已有独立 FTPS、非 IIS HTTP.sys 和 WinRM HTTPS 监听器可在隔离机通过 `endpoint-preview` 预览后逐次授权验证。`assess` 用于评估 IIS 扩展、其他 Windows 服务和文件部署，`renewal-check` 用于核对续签负责人、挑战清理和 CA 限流。
 
 ### Windows Server 上线前验证
 
-在桌面体验镜像中可以通过窗口配置，也可以使用 [Windows 无界面运维和验收手册](WINDOWS_OPERATIONS.md) 中的 `ANSSL.exe --manage` 命令。Server Core 的安装、无人登录换证和升级仍需实机验证。建议在与生产环境同版本的测试机上完成以下检查。
+在桌面体验镜像中可以通过窗口配置，也可以使用 `ANSSL.exe --manage` 命令。Server Core 的安装、无人登录换证和升级仍需实机验证。建议在与生产环境同版本的测试机上完成以下检查。
 
 1. 使用测试站点开启开机自动部署。退出 ANSSL 并注销远程桌面账号，从云端确认设备重新在线且仅有一条任务连接。
 2. 重启测试机，先不登录 Windows，向已授权的测试站点部署证书。核对任务结果和站点实际返回的证书。
 3. 使用原管理员账号重新打开 ANSSL，确认「本机与启动」中的服务版本、运行状态和部署记录。关闭开机自动部署后，确认服务已移除，桌面端仍保留原来的设备标识和授权。
 
-Windows Server 2022、2025 x64 桌面体验是首批待验收环境。完整矩阵、隔离测试机命令及中断处理见 [Windows 验收说明](WINDOWS_PLAN.md#隔离测试机操作步骤)。
+Windows Server 2022、2025 x64 桌面体验是首批待验收环境。隔离测试机使用 [Windows 验收脚本](scripts/Invoke-WindowsAcceptance.ps1)。
 
 ## 开发与发布
 
@@ -78,6 +78,6 @@ make -C native package  # 完整打包，需要 macOS 和 NSIS
 make -C native acceptance OUT=build/check-001  # 在新的输出路径打包并生成 Windows 隔离验收目录
 ```
 
-更新[版本号](mygo.json)和[更新记录](CHANGELOG.md)后，推送匹配的标签（如 `native-v0.1.0`）。[GitHub Actions](../.github/workflows/native.yml) 会生成发布草稿，手动触发可生成预览包并按需勾选 [Windows 双系统验收](WINDOWS_OPERATIONS.md#windows-隔离验收)。发布时保留 `--latest=false`，避免影响 CLI 更新。
+更新[版本号](mygo.json)和[更新记录](CHANGELOG.md)后，推送匹配的标签（如 `native-v0.1.0`）。[GitHub Actions](../.github/workflows/native.yml) 会生成发布草稿，手动触发可生成预览包并按需勾选 Windows 双系统验收。发布时保留 `--latest=false`，避免影响 CLI 更新。
 
 首次发布前，将与 `updates.publicKey` 配对的 `mygo-update.key` 文件原文保存为 Actions Secret `MYGO_UPDATER_PRIVATE_KEY`，并离线备份。工作流已配置[应用更新签名](https://mygo.run/zh/docs/updates)。[Windows 代码签名](https://mygo.run/zh/docs/distribution)需另配证书和签名工具。
