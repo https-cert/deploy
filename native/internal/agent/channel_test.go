@@ -16,6 +16,7 @@ import (
 	"github.com/https-cert/deploy/native/internal/openapi"
 	pb "github.com/https-cert/deploy/pb/deployPB"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
 // inventoryMachine 仅提供资源发现，任何系统写入都应使测试失败。
@@ -29,10 +30,25 @@ func (m *inventoryMachine) List(context.Context) ([]deploy.Binding, error) {
 	return []deploy.Binding{m.site}, nil
 }
 
+// Inspect 用内存模拟可读的计算机证书库及 IIS 管理组件。
+func (m *inventoryMachine) Inspect(context.Context) deploy.LocalInventory {
+	return deploy.LocalInventory{IIS: true, Administration: true}
+}
+
+// Verify 对只读请求仅接受当前站点原指纹，不允许测试任务携带新材料。
+func (m *inventoryMachine) Verify(_ context.Context, b deploy.Binding, der []byte) error {
+	if len(der) > 0 || b.Hash != m.site.Hash {
+		return errors.New("意外的部署核验")
+	}
+	return nil
+}
+
 // testAgent 装配不会访问 Windows 或外部网络的测试执行器。
 func testAgent() (*Agent, *inventoryMachine) {
-	m := &inventoryMachine{site: deploy.Inventory([]deploy.Binding{{SiteID: 5, Site: "Demo", IP: "*", Info: "*:443:example.org", Host: "example.org", Flags: 1, Port: 443, Hash: strings.Repeat("A", 40)}})[0]}
-	return New(m, Config{ID: "test-device", Key: "test-credential"}, func(Config) error { return nil }, "test", true), m
+	m := &inventoryMachine{site: deploy.Inventory([]deploy.Binding{{State: "Started", SiteID: 5, Site: "Demo", IP: "*", Info: "*:443:example.org", Host: "example.org", Flags: 1, Port: 443, Hash: strings.Repeat("A", 40)}})[0]}
+	a := New(m, Config{ID: "test-device", Key: "test-credential"}, func(Config) error { return nil }, "test", true)
+	a.Journal = new(memoryJournal).store("tester")
+	return a, m
 }
 
 // TestLocalConsent 验证新增目标默认不可用、授权绑定指纹、撤销和本地保存失败的行为。
@@ -71,6 +87,40 @@ func TestLocalConsent(t *testing.T) {
 	raw, err := json.Marshal(state)
 	if err != nil || strings.Contains(string(raw), c.Key) || strings.Contains(string(raw), "private") {
 		t.Fatal("快照包含密钥或内部错误")
+	}
+}
+
+// TestWindowsProtocol 固定当前 ANSSL 的能力编号及真实 JSON 信封行为，兼容附加字段，拒绝只有 generation 的任务。
+func TestWindowsProtocol(t *testing.T) {
+	if iis != 27 || store != 28 || local != 1 {
+		t.Fatal("当前客户端能力编号已变化，需与部署服务联调")
+	}
+	fields := new(pb.DeploymentExecuteRequest).ProtoReflect().Descriptor().Fields()
+	for n, name := range map[protoreflect.FieldNumber]protoreflect.Name{7: "cert_key", 8: "certificate_fingerprint", 9: "task_id"} {
+		if field := fields.ByNumber(n); field == nil || field.Name() != name || field.Kind() != protoreflect.StringKind {
+			t.Fatalf("执行请求字段 %d 不兼容", n)
+		}
+	}
+	a, m, _, _ := testDeployment("", true)
+	c, _ := a.snapshot()
+	for _, withVersion := range []bool{false, true} {
+		extra := ""
+		if withVersion {
+			extra = fmt.Sprintf(`,"certKey":"demo","certificateFingerprint":"%s","taskId":"18"`, strings.Repeat("f", 64))
+		}
+		payload := fmt.Sprintf(`{"clientId":%q,"requestId":"probe","executeRequest":{"selector":{"provider":"PROVIDER_ANSSL_CLI","deploymentType":27,"targetRef":%q},"generation":7%s}}`, c.ID, m.site.Ref, extra)
+		var msg pb.DeploymentResponse
+		if err := (protojson.UnmarshalOptions{DiscardUnknown: true}).Unmarshal([]byte(payload), &msg); err != nil {
+			t.Fatal(err)
+		}
+		reply := a.respond(t.Context(), c, &msg)
+		result := reply.GetExecuteResponse().GetResult()
+		if result == nil || reply.RequestId != "probe" || (result.Status == pb.DeploymentExecutionResult_STATUS_SUCCESS) != withVersion {
+			t.Fatalf("协议结果错误 %v", reply)
+		}
+		if !withVersion && (m.downloads != 0 || len(m.calls) != 0) {
+			t.Fatal("无证书版本任务触发下载或写入")
+		}
 	}
 }
 

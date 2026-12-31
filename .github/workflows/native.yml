@@ -19,6 +19,11 @@ on:
       - '.github/workflows/native.yml'
   # 手动触发只提供构建预览，发布须由 native-v* 标签触发。
   workflow_dispatch:
+    inputs:
+      windows_acceptance:
+        description: '在独立的 Windows Server 2022 和 2025 上验收预览版'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -94,7 +99,23 @@ jobs:
         run: brew install makensis
       - name: Build preview installers
         if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/native-v')
-        run: make package DIST=build/dist
+        env:
+          CHECK_WINDOWS: ${{ github.event_name == 'workflow_dispatch' && inputs.windows_acceptance }}
+        run: |
+          if [[ "$CHECK_WINDOWS" == true ]]; then
+            make acceptance DIST=build/dist
+            mv build/windows-acceptance.* build/windows-acceptance
+          else
+            make package DIST=build/dist
+          fi
+      # 独立分发测试程序，防止它被混入标签草稿或更新清单。
+      - uses: actions/upload-artifact@v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance
+        with:
+          name: windows-acceptance
+          path: native/build/windows-acceptance/
+          if-no-files-found: error
+          retention-days: 7
       - name: Sign and verify the six desktop updates
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/native-v')
         env:
@@ -108,6 +129,50 @@ jobs:
             native/build/notes.md
           if-no-files-found: error
           compression-level: 0
+          retention-days: 14
+
+  # 手动预览只在一次性的托管虚拟机执行。两台机器使用相同的预览产物。
+  windows-acceptance:
+    if: github.event_name == 'workflow_dispatch' && inputs.windows_acceptance
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions: {}
+    defaults:
+      run:
+        shell: powershell
+        working-directory: native/windows-acceptance
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-acceptance
+          path: native/windows-acceptance
+      - name: Check the portable image, desktop and installer on a clean account
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'A disposable hosted VM is required' }
+          New-Item -ItemType Directory -Path reports | Out-Null
+          .\Check-Desktop-amd64.exe -report reports\desktop.json -save-views=false
+          if ($LASTEXITCODE -ne 0) { throw '桌面验收未完整通过' }
+          .\Invoke-WindowsAcceptance.ps1 -Suite Installer -Isolated -ReportPath reports\installer.json
+      - name: Validate Windows roles and run isolated service and TLS tests
+        run: |
+          $roles = Install-WindowsFeature -Name Web-Server,Web-Mgmt-Console,Web-Ftp-Service
+          if (!$roles.Success -or $roles.RestartNeeded -eq 'Yes') { throw 'IIS and FTP roles are not ready' }
+          Start-Service -Name W3SVC,FTPSVC
+          foreach ($suite in @('Core','Service','IIS','HTTP','FTPS')) {
+            .\Invoke-WindowsAcceptance.ps1 -Suite $suite -Isolated -ReportPath "reports\$suite.json"
+          }
+          .\Invoke-WindowsAcceptance.ps1 -Suite IIS -Store WebHosting -Isolated -ReportPath reports\iis-webhosting.json
+      - uses: actions/upload-artifact@v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: acceptance-${{ matrix.runner }}
+          path: native/windows-acceptance/reports/*.json
+          if-no-files-found: error
           retention-days: 14
 
   draft:

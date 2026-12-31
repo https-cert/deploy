@@ -199,3 +199,49 @@ func TestRuleContract(t *testing.T) {
 		t.Fatal("缺少版本仍尝试解除关联")
 	}
 }
+
+// TestDeviceReport 在回环 TLS 上核对 HTTP 方法、公开字段和应答关联。
+func TestDeviceReport(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-key" || r.URL.RawQuery != "" {
+			t.Error("设备回报未遵循固定鉴权方式")
+		}
+		switch r.URL.Path {
+		case "/deploy/clients/desktop":
+			if r.Method != "GET" {
+				t.Error("设备状态方法错误")
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"clientId":"desktop","enabled":true,"receiptProtocol":"windows-receipts-v1"}}`)
+		case "/deploy/clients/desktop/receipts":
+			var body map[string]string
+			if r.Method != "POST" || json.UnmarshalRead(r.Body, &body) != nil || len(body) != 5 || body["chainSHA256"] != strings.Repeat("b", 64) || body["certKey"] != "demo" || body["targetRef"] != "store" {
+				t.Error("回执字段错误")
+			}
+			fmt.Fprint(w, `{"code":0,"data":{"decision":"accepted","taskId":"18","state":"applied"}}`)
+		default:
+			t.Error("请求了未知设备")
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := New("test-key")
+	c.base = srv.URL
+	c.http.Transport = srv.Client().Transport
+	d, err := c.Device(t.Context(), "desktop")
+	if err != nil || d.Enabled == nil || !*d.Enabled || d.Protocol != ReceiptFeature {
+		t.Fatal(err, d)
+	}
+	r := TaskReport{TaskID: "18", Ref: "store", Key: "demo", Digest: strings.Repeat("b", 64), State: "applied"}
+	if decision, err := c.Report(t.Context(), "desktop", r); err != nil || decision != "accepted" {
+		t.Fatal(decision, err)
+	}
+	r.TaskID = "19"
+	if _, err := c.Report(t.Context(), "desktop", r); err == nil {
+		t.Fatal("接受了其他任务的应答")
+	}
+	r.TaskID = "18"
+	r.State = "pending"
+	if _, err := c.Report(t.Context(), "desktop", r); err == nil {
+		t.Fatal("接受了不同状态的应答")
+	}
+}

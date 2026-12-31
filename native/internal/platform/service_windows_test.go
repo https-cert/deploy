@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/https-cert/deploy/native/internal/agent"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 )
 
@@ -90,5 +91,43 @@ func TestServiceName(t *testing.T) {
 	}
 	if handled, err := RunService([]string{serviceArg}, "test"); !handled || err == nil {
 		t.Fatal("普通路径下的进程不能直接启动服务")
+	}
+}
+
+// TestServiceBackupArchive 使用临时目录模拟从无版本服务升级后停用和再次安装的清理流程。
+func TestServiceBackupArchive(t *testing.T) {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		t.Skip("需要管理员权限创建和读取服务专用目录")
+	}
+	base := t.TempDir()
+	b := &bootService{store: configStore{dir: filepath.Join(base, "test-service"), protect: testTransform}}
+	if err := os.Mkdir(b.store.dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := b.store.openDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = dir.WriteFile(configBackup, []byte("old-cipher"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	dir.Close()
+	for range 2 {
+		if err = b.archiveMigrationBackup(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = b.cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if err = b.createPrivateDir(); err != nil {
+		t.Fatal("无法重新安装服务", err)
+	}
+	backups, err := filepath.Glob(filepath.Join(base, "test-service-backup-*", configBackup))
+	if err != nil || len(backups) != 1 {
+		t.Fatal("备份数量异常", err)
+	}
+	if data, err := os.ReadFile(backups[0]); err != nil || string(data) != "old-cipher" {
+		t.Fatal("迁移前的密文发生变化", err)
 	}
 }

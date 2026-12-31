@@ -117,6 +117,7 @@ func (a *app) serviceRecovery() {
 					ui.PrimaryButton("重新检测配置").Style(control).Disabled(a.busy).OnClick(func() { a.submit(agent.Request{Action: "retryStartup"}) })
 				})
 			})
+			a.diagnosticsRow()
 			settingRow("重新配置", "如果无法恢复，可以备份现有配置并关闭服务。已安装的证书和 IIS 绑定会保留。", func() {
 				ui.Button("备份并关闭服务").Style(control).Disabled(a.busy).OnClick(func() {
 					a.ask("确认备份并关闭", "将现有服务和用户配置的密文备份到 Program Files 下独立的 ANSSLDeployment-…-backup-… 目录，只有管理员和系统可以访问。随后移除本账号的后台服务并清空本机配置。需要重新连接并授权，已安装的证书和 IIS 绑定不变。", agent.Request{Action: "resetStartup"})
@@ -126,11 +127,19 @@ func (a *app) serviceRecovery() {
 	})
 }
 
+// channelOnline 当前窗口持有任务通道时还要核对心跳，查看窗口和目录模式沿用各自的连接状态。
+func channelOnline(s *agent.Snapshot) bool {
+	return s.Online && (s.Runtime.Owner == "" || s.Runtime.Connected)
+}
+
 // connectionSettings 独立显示 OpenAPI、部署通道和系统权限，联网失败不能清除已保存的凭据。
 func (a *app) connectionSettings() {
 	ui.ScrollView().Style(fillBody).Children(func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(21), s.Padding(3, 10, 10, 0)).Children(func() {
 			a.updateSettings()
+			if a.state.Peek().Directory == "" {
+				a.diagnosticsRow()
+			}
 			ui.Show(func() bool { snap := a.state.Get(); return snap.Temporary && snap.ID != "" }, func() {
 				ui.Text("系统密钥服务不可用。凭据和本机规则仅保留到退出，已部署的证书文件仍会保留。").Style(muted, s.TextColor(amber), s.Width(s.Fill))
 			})
@@ -179,19 +188,27 @@ func (a *app) connectionSettings() {
 					ui.Dynamic(func() {
 						snap := a.state.Get()
 						status := snap.Status
-						if snap.Online {
+						online := channelOnline(snap)
+						switch {
+						case online && snap.DeviceDisabled:
+							status = "云端已停用此设备，请在控制台启用后再接收部署任务。"
+						case online && snap.ReadOnly:
+							status = "已连接，取得管理员权限后才能执行部署。"
+						case online:
 							status = "已连接，可以接收云端消息。"
-							if snap.ReadOnly {
-								status = "已连接，取得管理员权限后才能执行部署。"
-							}
+						case snap.Online:
+							status = "尚未确认最近通信，请重新连接。"
 						}
 						settingRow("WebSocket 任务通道", status, func() {
-							if !snap.Online {
+							if !online {
 								ui.Button("立即重连").Style(control).Disabled(a.busy).OnClick(func() { a.submit(agent.Request{Action: "reconnect"}) })
 							} else {
 								ui.Text("在线").Style(muted, s.TextColor(positive))
 							}
 						})
+						if !snap.StartupEnabled && snap.Runtime.Owner != "" {
+							settingRow("接单状态", runtimeSummary(snap), nil)
+						}
 					})
 					settingRow("定时刷新", "按间隔更新证书、规则和 IIS 列表，不影响实时任务接收。", a.refreshPicker)
 				})
@@ -217,6 +234,10 @@ func (a *app) connectionSettings() {
 				ui.Dynamic(func() {
 					snap := a.state.Get()
 					a.startupRow(snap)
+					if !snap.ReadOnly {
+						a.windowRow(snap.Window)
+					}
+					a.recoveryRows(snap)
 					login := "登录后以普通权限打开桌面程序，部署需要管理员权限。"
 					tray := "关闭窗口后保留托盘图标。退出程序或注销 Windows 后停止接收任务。"
 					if !a.tray {
@@ -228,10 +249,10 @@ func (a *app) connectionSettings() {
 						if snap.StartupVersion != "" {
 							status = "版本 " + snap.StartupVersion
 						}
-						if snap.StartupProblem == "" {
+						if snap.ServiceRunning {
 							status += " · 运行中"
 						} else {
-							status += " · 请检查服务"
+							status += " · 未确认运行"
 						}
 						settingRow("后台服务", status, func() {
 							if !snap.ReadOnly {
@@ -240,6 +261,7 @@ func (a *app) connectionSettings() {
 								})
 							}
 						})
+						settingRow("任务通道", runtimeSummary(snap), nil)
 						tray = "关闭窗口后可从托盘重新打开。退出桌面程序不影响后台服务。"
 						if !a.tray {
 							tray = "系统托盘不可用，关闭窗口会退出桌面程序。"
@@ -347,4 +369,64 @@ func (a *app) refreshPicker() {
 			}
 		})
 	})
+}
+
+// recoveryRows 只读复查和结束保护分开操作，避免把已人工处理误报为换证成功。
+func (a *app) recoveryRows(snap *agent.Snapshot) {
+	if snap.ReadOnly {
+		return
+	}
+	if snap.ProtectionError != "" {
+		settingRow("证书保护待检查", snap.ProtectionError, nil)
+	}
+	for _, p := range snap.Pending {
+		title := p.Site
+		if title == "" {
+			title = p.Ref
+		}
+		hint := p.Problem
+		if !p.NextCheck.IsZero() {
+			hint += "。下次复查 " + p.NextCheck.Local().Format("01-02 15:04")
+		}
+		settingRow("待核验 · "+title, hint, func() {
+			ui.Button("立即复查").Style(control).Disabled(a.busy).OnClick(func() {
+				a.submit(agent.Request{Action: "reviewDeployment", OperationID: p.ID})
+			})
+			ui.Button("已人工处理").Style(control).Disabled(a.busy).OnClick(func() {
+				a.ask("确认结束保护", "仅在已核对站点和证书、无需恢复后使用。将结束本次保护并撤销原账号下该目标的自动授权。不会删除证书或更改绑定。", agent.Request{Action: "closeDeployment", OperationID: p.ID, Hash: p.Next}, dialogField{"部署目标", title}, dialogField{"原证书", p.Previous}, dialogField{"目标证书", p.Next})
+			})
+		})
+	}
+}
+
+// runtimeSummary 将服务运行、通道在线、云端禁用和待处理数量分开显示。
+func runtimeSummary(s *agent.Snapshot) string {
+	info := s.Runtime
+	if info.Owner == "" {
+		return "接单方和通信状态未知，等待下一次状态更新。"
+	}
+	state := "未连接"
+	if info.Connected {
+		state = "已连接"
+	}
+	if info.DeviceDisabled || !info.DeviceKnown && s.DeviceDisabled {
+		state += "，云端已停用设备"
+	} else if !info.DeviceKnown {
+		state += "，云端设备开关未知"
+	}
+	contact := "尚无成功通信"
+	if !info.LastContact.IsZero() {
+		contact = "最近通信 " + info.LastContact.Local().Format("01-02 15:04:05")
+	}
+	summary := fmt.Sprintf("%s · %s · %s · %d 项待核验", info.Owner, state, contact, info.Pending)
+	if !info.Started.IsZero() {
+		summary += " · 接管于 " + info.Started.Local().Format("01-02 15:04")
+	}
+	if info.LastResult != "" {
+		summary += " · 最近结果 " + string(info.LastResult)
+	}
+	if !info.NextCheck.IsZero() {
+		summary += " · 下次核验 " + info.NextCheck.Local().Format("15:04")
+	}
+	return summary
 }

@@ -23,9 +23,9 @@ func fixtureApp() *app {
 	a.page.Set(certificatesPage)
 	a.updated.Set(time.Date(2026, 12, 15, 11, 26, 42, 0, time.Local))
 	sites := deploy.Inventory([]deploy.Binding{
-		{SiteID: 1, Site: "客户门户", Info: "*:443:portal.example.org", IP: "*", Host: "portal.example.org", Flags: 1, Port: 443, Hash: strings.Repeat("A13F", 10), Expires: "2027-01-16"},
-		{SiteID: 2, Site: "订单中心", Info: "*:443:orders.example.org", IP: "*", Host: "orders.example.org", Flags: 1, Port: 443, Hash: strings.Repeat("FEB2", 10), Expires: "2027-02-18"},
-		{SiteID: 3, Site: "静态资源", Info: "*:443:cdn.example.net", IP: "*", Host: "cdn.example.net", Flags: 1, Port: 443, Hash: strings.Repeat("19CA", 10), Expires: "2027-02-11"},
+		{State: "Started", SiteID: 1, Site: "客户门户", Info: "*:443:portal.example.org", IP: "*", Host: "portal.example.org", Flags: 1, Port: 443, Hash: strings.Repeat("A13F", 10), Expires: "2027-01-16"},
+		{State: "Started", SiteID: 2, Site: "订单中心", Info: "*:443:orders.example.org", IP: "*", Host: "orders.example.org", Flags: 1, Port: 443, Hash: strings.Repeat("FEB2", 10), Expires: "2027-02-18"},
+		{State: "Started", SiteID: 3, Site: "静态资源", Info: "*:443:cdn.example.net", IP: "*", Host: "cdn.example.net", Flags: 1, Port: 443, Hash: strings.Repeat("19CA", 10), Expires: "2027-02-11"},
 	})
 	snap := &agent.Snapshot{ID: "anssl-win-01ab1234-5ab6-4789-8ab2-111315171921", Online: true, Status: "已连接 ANSSL", Sites: sites, Allowed: map[string]string{"store": "", sites[0].Ref: sites[0].Hash}, RulesLoaded: true,
 		Events: []string{"12-15 11:26:42   本机 · cert_sample_001 · store · 部署成功", "12-15 10:18:00   云端任务 sample-task · cert_sample_001 · iis-00001234 · 绑定已变化，请刷新后重试", "12-15 10:16:33   已授权云端部署 · store", "12-14 19:38:12   已验证并保存 Access Key"}}
@@ -79,6 +79,7 @@ func captureView(t *testing.T, tt *ui.Tester, name string) {
 // TestWorkspaceLayout 保证最小窗口的主要操作可达，切换主题和页面时保留证书选择与键盘操作。
 func TestWorkspaceLayout(t *testing.T) {
 	a := fixtureApp()
+	a.state.Peek().Certs[0].Version.Chain = strings.Repeat("1234567890abcdef", 4)
 	tt := ui.NewTester(a.view, 1080, 730)
 	defer tt.Close()
 	captureView(t, tt, "certificates")

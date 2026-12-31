@@ -21,9 +21,10 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
+const privateDirACL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 const servicePrefix = "ANSSLDeployment-"
 const serviceDescription = "Windows 启动后接收 ANSSL 已授权的 IIS 和计算机证书库部署任务。版本 "
-const handoffTimeout = 135 * time.Second // 包含 95 秒任务、20 秒独立回滚、10 秒上报与交接余量。
+const handoffTimeout = 135 * time.Second // 包含 70 秒任务、35 秒独立回滚、10 秒上报与交接余量。
 
 // bootService 每个 Windows 账号使用单独的服务和受限目录。管理员窗口与服务共用唯一的活动配置。
 type bootService struct {
@@ -81,6 +82,10 @@ func (b *bootService) registered() (agent.ServiceState, error) {
 	}
 	state.Outdated = state.Version == "" || mygo.CompareUpdateVersions(b.version, state.Version) > 0
 	status, err := service.Query()
+	state.Running = err == nil && status.State == svc.Running
+	if state.Running {
+		state.Runtime = b.readStatus()
+	}
 	switch {
 	case cfg.StartType != mgr.StartAutomatic:
 		// 不在管理员打开窗口时自动重新启用被手动禁用的服务。
@@ -135,7 +140,7 @@ func (b *bootService) take() error {
 }
 
 // openWindows 普通窗口只查询服务。管理员接管后再读取配置，损坏时保留锁并进入受限恢复界面。
-func openWindows(version string, user configStore) (*agent.Agent, error) {
+func openWindows(version string, user configStore, autoRepair bool) (*agent.Agent, error) {
 	b, err := currentService(version, user)
 	if err != nil {
 		return nil, err
@@ -153,6 +158,9 @@ func openWindows(version string, user configStore) (*agent.Agent, error) {
 			return nil, err
 		}
 	case admin:
+		if state.Version != "" && mygo.CompareUpdateVersions(state.Version, version) > 0 {
+			return nil, errors.New("后台服务版本较新，请先更新桌面程序")
+		}
 		// 服务仍有登记但专用目录被移除时重建受限空目录，允许锁定后进入配置恢复界面。
 		if _, statErr := os.Lstat(b.store.dir); errors.Is(statErr, os.ErrNotExist) {
 			if err := b.createPrivateDir(); err != nil {
@@ -162,9 +170,12 @@ func openWindows(version string, user configStore) (*agent.Agent, error) {
 		if err = b.take(); err != nil {
 			return nil, err
 		}
-		if cfg, err = b.load(); err != nil {
+		if cfg, err = b.load(); errors.Is(err, errNewerConfig) {
+			b.close()
+			return nil, err
+		} else if err != nil {
 			recovery = true
-		} else if state.Outdated {
+		} else if state.Outdated && autoRepair {
 			// 老服务没有版本标记，首次由管理员接管时一并迁移故障恢复设置。
 			if err = b.repair(context.Background()); err != nil {
 				state.Problem = "后台升级未完成，请在连接设置中修复服务。" + err.Error()
@@ -174,7 +185,11 @@ func openWindows(version string, user configStore) (*agent.Agent, error) {
 		}
 	}
 	a := agent.New(Machine{}, cfg, b.save, version, admin)
-	a.Startup = &agent.Startup{ServiceState: state, Recovery: recovery, Check: b.registered, Change: b.change, Repair: b.repair, Load: b.load, Reset: b.reset, Close: b.close}
+	if admin {
+		a.Journal = machineJournal(b.name)
+		a.PublishStatus = b.publishStatus
+	}
+	a.Startup = &agent.Startup{ServiceState: state, Recovery: recovery, Check: b.registered, Change: b.change, Repair: b.repair, Load: b.load, Reset: b.reset, Close: b.close, LastServiceCheck: b.lastServiceCheck}
 	return a, nil
 }
 
@@ -216,7 +231,7 @@ func (b *bootService) change(ctx context.Context, enable bool, cfg agent.Config)
 
 // createPrivateDir 创建时即限制继承权限。机器 DPAPI 必须配合仅 SYSTEM 和管理员可读的目录。
 func (b *bootService) createPrivateDir() error {
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
+	sd, err := windows.SecurityDescriptorFromString(privateDirACL)
 	if err != nil {
 		return err
 	}
@@ -320,6 +335,9 @@ func (b *bootService) uninstall(ctx context.Context, m *mgr.Mgr, cfg agent.Confi
 	if err = b.user.save(cfg); err != nil {
 		return errors.New("无法保存回当前用户，已保留开机部署服务")
 	}
+	if err = b.archiveMigrationBackup(); err != nil {
+		return fmt.Errorf("无法保留服务升级前的配置备份，已停止卸载: %w", err)
+	}
 	if err = stopService(ctx, service); err != nil {
 		return fmt.Errorf("停止开机部署服务失败: %w", err)
 	}
@@ -327,6 +345,7 @@ func (b *bootService) uninstall(ctx context.Context, m *mgr.Mgr, cfg agent.Confi
 		return fmt.Errorf("移除开机部署服务失败: %w", err)
 	}
 	_ = eventlog.Remove(b.name)
+	b.clearStatus()
 	b.close()
 	if err := b.cleanup(); err != nil {
 		return fmt.Errorf("开机自动部署已关闭，但未能完全清理服务目录: %w", err)

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // TestStartupSwitch 确认权限、配置、写锁和回滚均在执行器侧校验，窗口状态不能授予权限。
@@ -108,6 +109,31 @@ func TestStartupMaintenance(t *testing.T) {
 	a.elevated = false
 	if s := a.Handle(t.Context(), Request{Action: "repairStartup"}); s.Error == "" || repairs != 1 {
 		t.Fatal("普通窗口可修复服务")
+	}
+}
+
+// TestStartupObservationLost 查询失败或外部移除服务后，撤销上轮进程和通信状态，恢复查询后再显示。
+func TestStartupObservationLost(t *testing.T) {
+	a := New(nil, Config{}, nil, "test", false)
+	now := time.Now()
+	running := ServiceState{Enabled: true, Running: true, Version: "0.1.0",
+		Runtime: RuntimeStatus{Owner: "Windows 服务", Sampled: now, LastContact: now, Connected: true}}
+	state := running
+	var failure error
+	a.Startup = &Startup{ServiceState: running, Check: func() (ServiceState, error) { return state, failure }}
+	for _, err := range []error{errors.New("暂时无法访问服务管理器"), nil} {
+		state, failure = ServiceState{}, err
+		a.PollStartup()
+		s := a.Handle(t.Context(), Request{Action: "status"})
+		if !s.StartupEnabled || s.ServiceRunning || s.Runtime.Owner != "" || s.StartupProblem == "" {
+			t.Fatalf("已无法核实服务，仍显示上次的运行状态 %#v", s.Runtime)
+		}
+		state, failure = running, nil
+		a.PollStartup()
+		s = a.Handle(t.Context(), Request{Action: "status"})
+		if !s.ServiceRunning || !s.Runtime.Connected || s.StartupProblem != "" {
+			t.Fatal("服务查询恢复后仍展示错误")
+		}
 	}
 }
 

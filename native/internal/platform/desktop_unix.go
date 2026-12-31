@@ -115,3 +115,6 @@ func OpenConsole(bool) error { return errors.ErrUnsupported }
 
 // RunService 非 Windows 平台只进入桌面启动参数校验。
 func RunService([]string, string) (bool, error) { return false, nil }
+
+// OpenManagement 无界面的机器证书库与服务控制只由 Windows 实现。
+func OpenManagement(string, bool) (*agent.Agent, error) { return nil, errors.ErrUnsupported }

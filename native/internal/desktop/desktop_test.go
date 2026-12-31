@@ -187,4 +187,16 @@ func TestInProcessResult(t *testing.T) {
 	if !out.connected || out.success == "" || !strings.Contains(out.problem, "IIS 刷新失败") || out.state.ID != "new" || calls != 3 {
 		t.Fatal("刷新失败掩盖了密钥验证结果")
 	}
+	// 证书库部署只核实机器副本。只有 IIS 流程完成实际握手后才能报告 HTTPS 已生效。
+	for kind, expected := range map[string]string{"store": "证书和私钥", "iis": "本机 HTTPS"} {
+		r := agent.Request{Action: "deploy", Target: openapi.Target{Kind: kind}}
+		out = perform(t.Context(), handle, r, before)
+		if !strings.Contains(out.success, expected) || !strings.Contains(out.problem, "IIS 刷新失败") {
+			t.Fatal("部署结果与选择的目标不一致", kind, out.success, out.problem)
+		}
+		r.Key = "bad"
+		if out = perform(t.Context(), handle, r, before); out.success != "" || !strings.Contains(out.problem, "验证失败") {
+			t.Fatal("部署失败时错误报告成功")
+		}
+	}
 }

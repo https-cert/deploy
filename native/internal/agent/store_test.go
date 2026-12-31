@@ -27,6 +27,14 @@ type memoryStore struct {
 	failure        error                 // failure 模拟读取 IIS 失败。
 	adds           int                   // adds 记录写入数量。
 	removes        int                   // removes 记录删除数量。
+	httpIDs        []deploy.Identity     // httpIDs 模拟非 IIS 的 HTTP.sys 证书引用。
+	ftpIDs         []deploy.Identity     // ftpIDs 模拟 IIS FTP 或 FTPS 引用。
+	referenceErr   error                 // referenceErr 模拟外部服务查询中断。
+}
+
+// References 每次都返回实时状态，允许模拟用户确认前有其他服务开始使用该证书。
+func (m *memoryStore) References(context.Context) ([]deploy.Identity, []deploy.Identity, error) {
+	return m.httpIDs, m.ftpIDs, m.referenceErr
 }
 
 // Inspect 返回当前已安装的证书清单。
@@ -74,6 +82,7 @@ func localSample(t *testing.T) (*Agent, *memoryStore, convert.Job, *deploy.Bundl
 		}
 		return nil
 	}, "test", true)
+	a.Journal = new(memoryJournal).store("tester")
 	sk, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -265,5 +274,50 @@ func TestStoreViewerAndLock(t *testing.T) {
 		if result := viewer.Handle(t.Context(), Request{Action: action}); result.Error == "" || m.adds+m.removes != 0 {
 			t.Fatal("普通用户获得写权限")
 		}
+	}
+}
+
+// TestExternalReferences 使用纯证书库机器验证预览、提交前重查和查询失败时的独立处理。
+func TestExternalReferences(t *testing.T) {
+	a, m, job, _ := localSample(t)
+	ctx := t.Context()
+	m.info.IIS, m.info.Administration = false, false
+	plan, err := a.PrepareImport(ctx, job)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.referenceErr = errors.New("无法查询系统服务")
+	if s := a.Handle(ctx, Request{Action: "import", Import: plan}); s.Error != "" || m.adds != 1 {
+		t.Fatal("外部查询错误阻断了本机导入", s.Error)
+	}
+	cert := plan.Info
+	id := deploy.Identity{Store: "MY", Hash: strings.ToLower(cert.ID.Hash)}
+	for _, want := range []string{"HTTP.sys", "FTP", "无法查询系统服务"} {
+		m.httpIDs, m.ftpIDs, m.referenceErr = nil, nil, nil
+		before := a.Handle(ctx, Request{Action: "local"})
+		if p := RemovalProblem(&before, cert); p != "" {
+			t.Fatal("无引用时不能操作", p)
+		}
+		switch want {
+		case "HTTP.sys":
+			m.httpIDs = []deploy.Identity{id}
+		case "FTP":
+			m.ftpIDs = []deploy.Identity{id}
+		default:
+			m.referenceErr = errors.New(want)
+		}
+		after := a.Handle(ctx, Request{Action: "local"})
+		if !strings.Contains(RemovalProblem(&after, cert), want) || after.Error != "" {
+			t.Fatal("未显示实际保护原因", want)
+		}
+		if result := a.Handle(ctx, Request{Action: "remove", Remove: &cert}); !strings.Contains(result.Error, want) || m.removes != 0 {
+			t.Fatal("执行时绕过了外部引用检查", want, result.Error)
+		}
+	}
+	m.referenceErr = nil
+	id.Store = "WebHosting"
+	m.httpIDs = []deploy.Identity{id}
+	if result := a.Handle(ctx, Request{Action: "remove", Remove: &cert}); result.Error != "" || m.removes != 1 {
+		t.Fatal("错误阻止不同存储中的同指纹副本", result.Error)
 	}
 }

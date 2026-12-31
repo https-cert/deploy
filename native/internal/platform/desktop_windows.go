@@ -13,11 +13,32 @@ import (
 
 // Open 使用当前用户的本地数据目录。普通启动和同一账号的管理员启动共享设备标识。
 func Open(version string) (*agent.Agent, error) {
+	return openAccount(version, true)
+}
+
+// openAccount 复用单实例和交接机制，脚本只在明确请求修复时更新服务副本。
+func openAccount(version string, autoRepair bool) (*agent.Agent, error) {
 	dir, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, 0)
 	if err != nil {
 		return nil, errors.New("无法定位当前用户的本地数据目录")
 	}
-	return openWindows(version, configStore{dir: dir, protect: protect})
+	user := configStore{dir: dir, protect: protect}
+	// Windows 桌面单实例锁只覆盖窗口，另用账号文件锁协调管理命令和不同登录会话。
+	lease, err := lockAccount(user)
+	if err != nil {
+		return nil, err
+	}
+	a, err := openWindows(version, user, autoRepair)
+	if err != nil {
+		lease.Close()
+		return nil, err
+	}
+	closeSession := a.Startup.Close
+	a.Startup.Close = func() {
+		closeSession()
+		_ = lease.Close()
+	}
+	return a, nil
 }
 
 // protect 使用当前用户的 DPAPI，不启用机器范围解密，也不弹出凭据窗口。
@@ -85,4 +106,45 @@ func WaitForExit(pid uint32) error {
 		return errors.New("等待原窗口退出超时")
 	}
 	return nil
+}
+
+// lockAccount 借助文件区间锁串行化用户配置的读改写，进程结束后由 Windows 释放。
+func lockAccount(user configStore) (*os.File, error) {
+	dir, err := user.openDir()
+	if err != nil {
+		return nil, errors.New("无法打开账号数据目录")
+	}
+	defer dir.Close()
+	f, err := dir.OpenFile("session.lock", os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, errors.New("无法打开账号配置锁")
+	}
+	err = windows.LockFileEx(windows.Handle(f.Fd()), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
+	if err != nil {
+		f.Close()
+		return nil, errors.New("同一账号的窗口或管理命令仍在使用配置，请稍后重试")
+	}
+	return f, nil
+}
+
+// OpenManagement 只读检查避免接管服务、加载凭据或升级程序。写命令与窗口共用独占交接逻辑。
+func OpenManagement(version string, observer bool) (*agent.Agent, error) {
+	if !observer {
+		if !windows.GetCurrentProcessToken().IsElevated() {
+			return nil, os.ErrPermission
+		}
+		return openAccount(version, false)
+	}
+	b, err := currentService(version, configStore{})
+	if err != nil {
+		return nil, err
+	}
+	state, err := b.registered()
+	if err != nil {
+		return nil, errors.New("无法核对 Windows 服务登记")
+	}
+	a := agent.New(Machine{}, agent.Config{}, nil, version, windows.GetCurrentProcessToken().IsElevated())
+	a.Observer = true
+	a.Startup = &agent.Startup{ServiceState: state, Check: b.registered, LastServiceCheck: b.lastServiceCheck}
+	return a, nil
 }

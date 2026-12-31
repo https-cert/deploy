@@ -1,6 +1,7 @@
 # 本机发布助手、辅助脚本、编辑器技能和用于同级仓库的接入补丁
 /release.sh
-/scripts/
+/scripts/*
+!/scripts/Invoke-WindowsAcceptance.ps1
 /.agents/
 /integration/
 

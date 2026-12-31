@@ -19,7 +19,7 @@ var (
 	faint    = s.Palette.TextMuted
 	paper    = s.Palette.Background
 	rail     = tone("#F5F8FA", "#111A23")
-	line     = tone("#E3E9EE", "#2C3945")
+	line     = s.Palette.Border
 	soft     = tone("#F5F8FA", "#202C37")
 	accent   = tone("#00786E", "#55D8C5")
 	tint     = tone("#DCF3EF", "#153D3C")
@@ -38,7 +38,7 @@ var (
 	frame    = s.Of(s.BorderWidth(1), s.BorderColor(line), s.Radius(10))
 	motion   = ui.Animate(&ui.Transition{Animation: ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.EaseOut}, Colors: true})
 	// 窗口失焦时 MyGo 可能将主按钮切换为浅色外观，禁用文字需显式指定对比度。
-	control = s.Of(s.FontSize(13), s.FontWeight(s.Medium), s.Height(34), s.Radius(7), s.Padding(0, 13), s.Gap(7), s.NoShrink(true), s.Cursor(s.CursorPointer), s.Disabled(s.Background(line), s.TextColor(ink), s.Cursor(s.CursorDefault)), motion)
+	control = s.Of(s.FontSize(13), s.FontWeight(s.Medium), s.Height(34), s.Radius(7), s.Padding(0, 13), s.Gap(7), s.NoShrink(true), s.Cursor(s.CursorPointer), s.Disabled(s.Background(soft), s.TextColor(ink), s.Cursor(s.CursorDefault)), motion)
 	flat    = s.Of(control, s.Padding(0, 8), s.BorderWidth(0), s.Background(s.RGBA(0, 0, 0, 0)), s.TextColor(accent), s.Hover(s.Background(tint)), s.Pressed(s.Background(s.Palette.SurfacePressed)))
 	field   = s.Of(s.Height(36), s.Radius(7), s.FontSize(13), s.Background(paper))
 )
@@ -58,7 +58,21 @@ func configureTheme() {
 		t.FontSize, t.Radius, t.ScrollbarWidth = 14, 7, 5
 		t.DisabledOpacity = 0.7
 	}
-	ui.Current().SetThemes(light, dark)
+	ctx := ui.Current()
+	// 自定义主题需显式跟随系统偏好。只更新调色板，保留当前确认框、选择和键盘焦点。
+	ui.Effect(func() {
+		p := ctx.Preferences()
+		prefs := ui.Preferences{HighContrast: p.HighContrast, TextScale: p.TextScale}
+		l, d := light.WithPreferences(prefs), dark.WithPreferences(prefs)
+		if p.HighContrast {
+			for _, theme := range []*ui.Theme{l, d} {
+				theme.Focus, theme.TextMuted, theme.Border = theme.Text, theme.Text, theme.Text
+				theme.DisabledOpacity = 0.9
+				theme.ScrollbarWidth = 10
+			}
+		}
+		ctx.SetThemes(l, d)
+	})
 }
 
 // glyph 保持图标宽高一致，不随旁边文本压缩。
@@ -138,6 +152,8 @@ func (a *app) view() {
 					a.rules()
 				case localPage:
 					a.localCertificates()
+				case auditPage:
+					a.siteAudit()
 				case convertPage:
 					a.converter()
 				case eventsPage:
@@ -159,6 +175,10 @@ func (a *app) refresh() {
 	}
 	if a.page.Peek() == localPage {
 		a.submit(agent.Request{Action: "local"})
+		return
+	}
+	if a.page.Peek() == auditPage {
+		a.submit(agent.Request{Action: "audit"})
 		return
 	}
 	if a.state.Peek().ID != "" {
@@ -203,8 +223,11 @@ func (a *app) header() {
 				return "更新于 " + t.Format("15:04:05")
 			}).Style(caption)
 		})
+		ui.Show(func() bool { return a.page.Get() == auditPage }, func() {
+			ui.PrimaryButton("立即巡检").Style(control).Disabled(a.busy).OnClick(a.refresh).Tooltip("只读检查本机绑定、证书和 TLS  ·  F5")
+		})
 		ui.Show(func() bool {
-			return a.page.Get() != convertPage && (a.page.Get() == localPage || a.state.Get().ID != "")
+			return a.page.Get() != convertPage && a.page.Get() != auditPage && (a.page.Get() == localPage || a.state.Get().ID != "")
 		}, func() {
 			toolButton("刷新", syncIcon, control, a.refresh).Tooltip("刷新  F5").Disabled(a.busy)
 		})

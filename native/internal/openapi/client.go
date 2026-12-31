@@ -24,16 +24,24 @@ type Client struct {
 	http *http.Client // http 限制请求时间并禁用重定向。
 }
 
+// PublicVersion 与服务端共用 DER 顺序，旧版服务省略时各摘要为空。
+type PublicVersion struct {
+	Leaf      string `json:"leafSHA256"`  // Leaf 是叶证书公开 DER 的摘要。
+	Chain     string `json:"chainSHA256"` // Chain 是云端部署任务要求的完整链版本。
+	Presented string `json:"tlsSHA256"`   // Presented 包含叶证书和中间链，省略可选自签根。
+}
+
 // Certificate 是用于选择证书的公开元数据，不含私钥。
 type Certificate struct {
-	CA        string   `json:"ca"`           // CA 是平台展示的签发机构。
-	NotBefore string   `json:"notBefore"`    // NotBefore 是证书的生效时间。
-	Key       string   `json:"certKey"`      // Key 是跨续签版本稳定的证书标识。
-	Domain    string   `json:"domain"`       // Domain 是主域名。
-	Domains   []string `json:"domains"`      // Domains 是 SAN 列表。
-	Status    string   `json:"status"`       // Status 为 normal 时才允许下载。
-	Algorithm string   `json:"keyAlgorithm"` // Algorithm 区分同域名证书。
-	NotAfter  string   `json:"notAfter"`     // NotAfter 为 RFC3339 过期时间。
+	Version   PublicVersion `json:"version,omitzero"` // Version 用于巡检与部署前核对用户确认的公开版本。
+	CA        string        `json:"ca"`               // CA 是平台展示的签发机构。
+	NotBefore string        `json:"notBefore"`        // NotBefore 是证书的生效时间。
+	Key       string        `json:"certKey"`          // Key 是跨续签版本稳定的证书标识。
+	Domain    string        `json:"domain"`           // Domain 是主域名。
+	Domains   []string      `json:"domains"`          // Domains 是 SAN 列表。
+	Status    string        `json:"status"`           // Status 为 normal 时才允许下载。
+	Algorithm string        `json:"keyAlgorithm"`     // Algorithm 区分同域名证书。
+	NotAfter  string        `json:"notAfter"`         // NotAfter 为 RFC3339 过期时间。
 }
 
 // Material 只传入部署引擎，不能写到界面快照或日志。
@@ -175,7 +183,7 @@ func (c *Client) Certificates(ctx context.Context) ([]Certificate, error) {
 			Certs []Certificate `json:"certs"` // Certs 是当前页。
 			Total *int          `json:"total"` // Total 必须明确返回，避免异常响应清空界面。
 		}
-		if err := c.call(ctx, fmt.Sprintf("/cert?status=normal&size=100&page=%d", page), nil, &data); err != nil {
+		if err := c.call(ctx, fmt.Sprintf("/cert?status=normal&size=100&page=%d&includeVersion=1", page), nil, &data); err != nil {
 			return nil, err
 		}
 		if data.Total == nil || *data.Total < 0 || len(all)+len(data.Certs) > *data.Total {
@@ -204,7 +212,7 @@ func (c *Client) Detail(ctx context.Context, key string) (Certificate, error) {
 	if !ValidKey(key) {
 		return data, errors.New("证书标识无效")
 	}
-	if err := c.call(ctx, "/cert/"+url.PathEscape(key), nil, &data); err != nil {
+	if err := c.call(ctx, "/cert/"+url.PathEscape(key)+"?includeVersion=1", nil, &data); err != nil {
 		return data, err
 	}
 	if data.Status != "normal" || data.Key != key {

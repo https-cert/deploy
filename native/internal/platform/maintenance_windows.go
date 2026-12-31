@@ -19,12 +19,38 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 )
 
+// archiveMigrationBackup 停用服务前将升级备份移到独立受限目录，避免清理遗漏导致无法再次安装。
+func (b *bootService) archiveMigrationBackup() error {
+	src := filepath.Join(b.store.dir, configDirectory, configBackup)
+	info, err := os.Lstat(src)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errors.New("服务升级备份文件无效")
+	}
+	backup := &bootService{store: configStore{dir: b.store.dir + "-backup-" + uuid.New().String()}}
+	if err = backup.createPrivateDir(); err != nil {
+		return err
+	}
+	// 同卷移动原始密文，进程中断后重试时不会覆盖先前已经归档的备份。
+	if err = os.Rename(src, filepath.Join(backup.store.dir, configBackup)); err != nil {
+		_ = os.Remove(backup.store.dir)
+	}
+	return err
+}
+
 // reset 仅在明确确认且原服务配置仍无法读取时执行，独立备份目录继续沿用管理员和 SYSTEM 专有权限。
 func (b *bootService) reset(ctx context.Context) (bool, error) {
 	if b.release == nil || !windows.GetCurrentProcessToken().IsElevated() {
 		return true, errors.New("需要管理员接管服务")
 	}
-	if _, err := b.load(); err == nil {
+	if _, err := b.load(); errors.Is(err, errNewerConfig) {
+		return true, err
+	} else if err == nil {
 		return true, errors.New("配置已恢复，请重新检测")
 	}
 	backup := &bootService{store: configStore{dir: b.store.dir + "-backup-" + uuid.New().String()}}
@@ -71,6 +97,20 @@ func (b *bootService) logFailure(id uint32, message string) {
 	}
 	defer log.Close()
 	_ = log.Error(id, message)
+}
+
+// logAudit 服务没有交互式桌面，仅向已注册的事件源写入匿名巡检变化计数。
+func (b *bootService) logAudit(summary string, warning bool) {
+	log, err := eventlog.Open(b.name)
+	if err != nil {
+		return
+	}
+	defer log.Close()
+	if warning {
+		_ = log.Warning(201, summary)
+	} else {
+		_ = log.Info(202, summary)
+	}
 }
 
 // stopService 幂等停止当前副本，处理 SCM 仍在启动或已经停止的情况。

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/pem"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,69 @@ type fakeCloud struct {
 	info  openapi.Certificate // info 是刷新时的证书版本。
 	raw   openapi.Material    // raw 是单次模拟下载材料。
 	calls int                 // calls 统计详情查询和材料获取。
+}
+
+// TestDeploymentVersion 使用同一叶证书和两种完整链，分别在详情和下载时模拟续签。
+func TestDeploymentVersion(t *testing.T) {
+	sample, source, roots := cloudFixture(t)
+	_, tail := pem.Decode(sample.chain)
+	root, _ := pem.Decode(tail)
+	leaf := fmt.Sprintf("%x", sha256.Sum256(sample.leaf))
+	full := fmt.Sprintf("%x", sha256.Sum256(append(bytes.Clone(sample.leaf), root.Bytes...)))
+	version := openapi.PublicVersion{Leaf: leaf, Chain: full, Presented: leaf}
+	for _, name := range []string{"完整链", "详情已续签", "下载链发生变化", "详情省略主域名", "仅命令行标识", "旧后端", "旧后端已续签", "域名变化", "叶证书摘要不符", "送达链摘要不符", "详情域名变化"} {
+		t.Run(name, func(t *testing.T) {
+			cloud := *source
+			cloud.info.Version = version
+			pick := cloud.info
+			wantCalls, success := 2, true
+			switch name {
+			case "完整链":
+				pick.Version.Chain = strings.ToUpper(full)
+				pick.Domain = strings.ToUpper(pick.Domain) + "."
+			case "详情已续签":
+				cloud.info.Version.Chain = leaf
+				wantCalls, success = 1, false
+			case "下载链发生变化":
+				cloud.raw.FullChain = string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: sample.leaf}))
+				success = false
+			case "详情省略主域名":
+				cloud.info.Domain = ""
+			case "仅命令行标识":
+				pick = openapi.Certificate{Key: pick.Key}
+				cloud.info.Domain = ""
+			case "旧后端", "旧后端已续签":
+				pick.Version, cloud.info.Version = openapi.PublicVersion{}, openapi.PublicVersion{}
+				if name == "旧后端已续签" {
+					cloud.info.NotAfter = time.Now().Add(time.Hour).Format(time.RFC3339)
+					wantCalls, success = 1, false
+				}
+			case "域名变化":
+				cloud.raw.Domain, success = "another.example.org", false
+			case "叶证书摘要不符":
+				pick.Version.Leaf, cloud.info.Version.Leaf, success = full, full, false
+			case "送达链摘要不符":
+				pick.Version.Presented, cloud.info.Version.Presented, success = full, full, false
+			case "详情域名变化":
+				cloud.info.Domain = "new.example.org"
+				wantCalls, success = 1, false
+			}
+			bundle, err := PrepareDeployment(t.Context(), pick, &cloud, roots)
+			if (err == nil) != success || cloud.calls != wantCalls || !success && bundle != nil {
+				t.Fatal("版本核对或下载次数不符", err, cloud.calls)
+			}
+			if success && (bundle == nil || !bytes.Equal(bundle.Leaf.Raw, sample.leaf) || bundle.Key == nil) {
+				t.Fatal("下载结果与确认版本不符")
+			}
+			if pick.Domain != "" {
+				cloud.calls = 0
+				job := Job{Cloud: pick, Mode: CloudPFX}
+				if _, err := job.readCloud(t.Context(), &cloud); (err == nil) != success || cloud.calls != wantCalls {
+					t.Fatal("转换或导入的版本核对与部署不一致", err, cloud.calls)
+				}
+			}
+		})
+	}
 }
 
 // Detail 不发起真实网络连接。
@@ -112,6 +176,10 @@ func TestCloudSelectionIdentity(t *testing.T) {
 	wild := &x509.Certificate{DNSNames: []string{"*.example.org"}}
 	if !coversDomain(wild, "*.EXAMPLE.ORG") || !coversDomain(wild, "www.example.org") || coversDomain(wild, "example.org") || coversDomain(wild, "*.other.example.org") {
 		t.Fatal("未准确区分通配符域名和具体主机")
+	}
+	idn := &x509.Certificate{DNSNames: []string{"*.xn--fsqu00a.org"}}
+	if !coversDomain(idn, "*.例子.org.") || !coversDomain(idn, "www.例子.org") || coversDomain(idn, "a.b.例子.org") || coversDomain(idn, "*.*.例子.org") {
+		t.Fatal("证书下载与 IIS 识别的国际化域名范围不一致")
 	}
 }
 

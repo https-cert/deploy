@@ -1,29 +1,42 @@
 package desktop
 
 import (
+	"fmt"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/https-cert/deploy/native/internal/agent"
 )
 
 const allEvents = "全部记录"
 
 // eventRow 兼容旧版本的纯文本日志，不要求用户迁移已有配置。
 type eventRow struct {
-	id     int    // id 区分同一秒内内容相同的多次操作。
-	when   string // when 是本地记录中的时间。
-	body   string // body 是脱敏操作摘要。
-	raw    string // raw 用于复制原始脱敏记录。
-	kind   string // kind 区分配置、证书管理、本机部署和云端任务。
-	failed bool   // failed 仅用于明确的部署失败。
+	result agent.DeploymentResult // result 保留对应版本和操作 ID，避免筛选后按可见序号回退。
+	state  agent.DeploymentState  // state 仅使用结构化结果，旧记录保留显示原文。
+	id     int                    // id 区分同一秒内内容相同的多次操作。
+	when   string                 // when 是本地记录中的时间。
+	body   string                 // body 是脱敏操作摘要。
+	raw    string                 // raw 用于复制原始脱敏记录。
+	kind   string                 // kind 区分配置、证书管理、本机部署和云端任务。
+	failed bool                   // failed 仅用于明确的部署失败。
 }
 
 // eventRows 按记录格式识别来源，保留无法解析的旧条目以便排查。
 func eventRows(events []string, q, filter string) []eventRow {
+	return deploymentRows(events, nil, q, filter)
+}
+
+// deploymentRows 新操作由执行器提供精确结果，旧日志仅用已知历史格式兼容显示。
+func deploymentRows(events []string, results []agent.DeploymentResult, q, filter string) []eventRow {
 	var rows []eventRow
 	for i, raw := range events {
-		if !matches(q, raw) {
+		var result agent.DeploymentResult
+		if i < len(results) {
+			result = results[i]
+		}
+		if !matches(q, raw, result.Site, result.Previous.Hash, result.Next.Hash) {
 			continue
 		}
 		when, body, ok := strings.Cut(raw, "   ")
@@ -38,18 +51,29 @@ func eventRows(events []string, q, filter string) []eventRow {
 		} else if strings.HasPrefix(body, "本机证书 · ") {
 			kind = "本机证书"
 		}
-		failed := (kind == "本机部署" || kind == "云端任务") && !strings.HasSuffix(body, " · 部署成功")
-		if filter != allEvents && filter != kind && !(filter == "部署失败" && failed) {
+		state := result.State
+		if state == "" && (kind == "本机部署" || kind == "云端任务") {
+			switch {
+			case strings.Contains(body, "部署成功 · 本机记录待保存"):
+				state = agent.Saving
+			case strings.Contains(body, " · 部署成功"):
+				state = agent.Applied
+			default:
+				state = agent.Failed
+			}
+		}
+		failed := state == agent.Failed
+		if filter != allEvents && filter != kind && filter != string(state) {
 			continue
 		}
-		rows = append(rows, eventRow{id: i, when: when, raw: raw, body: body, kind: kind, failed: failed})
+		rows = append(rows, eventRow{id: i, when: when, raw: raw, body: body, kind: kind, failed: failed, state: state, result: result})
 	}
 	return rows
 }
 
 // events 将筛选与列表独立，长任务记录可悬浮查看和复制完整内容。
 func (a *app) events() {
-	filters := []string{allEvents, "本机部署", "云端任务", "部署失败", "本机证书", "本机配置"}
+	filters := []string{allEvents, "本机部署", "云端任务", "部署失败", "本机证书", "本机配置", "已生效", "已生效待保存", "已回滚", "待核验", "需人工处理", "人工确认"}
 	if a.state.Peek().Directory != "" {
 		filters = []string{allEvents, "本机部署", "部署失败", "本机证书", "本机配置"}
 	}
@@ -57,7 +81,10 @@ func (a *app) events() {
 		searchField(a.eventQuery, "搜索记录", "搜索时间、证书 ID 或操作")
 		ui.Select(a.eventFilter, filters).Style(field, s.Width(138)).Label("记录类型")
 	})
-	results := ui.NewMemoFunc(func() []eventRow { return eventRows(a.state.Get().Events, a.eventQuery.Get(), a.eventFilter.Get()) }, nil)
+	results := ui.NewMemoFunc(func() []eventRow {
+		snap := a.state.Get()
+		return deploymentRows(snap.Events, snap.Results, a.eventQuery.Get(), a.eventFilter.Get())
+	}, nil)
 	ui.Show(func() bool { return len(results.Get()) > 0 }, func() {
 		ui.Column().Style(fillBody, frame).Children(func() {
 			ui.Row().Style(tableRow, s.Background(soft), s.Height(39), s.Radius(9, 9, 0, 0), caption).Children(func() {
@@ -73,6 +100,8 @@ func (a *app) events() {
 				} else if e.kind != "本机配置" {
 					if e.failed {
 						color, icon = danger, alertIcon
+					} else if e.state != agent.Applied {
+						color, icon = amber, alertIcon
 					} else {
 						color, icon = positive, checkIcon
 					}
@@ -83,14 +112,17 @@ func (a *app) events() {
 					text := strings.TrimPrefix(e.body, "本机 · ")
 					if e.kind == "本机证书" {
 						text = strings.TrimPrefix(e.body, "本机证书 · ")
-					} else if e.failed {
-						if j := strings.LastIndex(text, " · "); j >= 0 {
-							text = "部署失败 · " + text[j+len(" · "):]
-						}
-					} else if e.kind != "本机配置" {
-						text = "部署成功 · " + strings.TrimSuffix(text, " · 部署成功")
+					} else if e.state != "" && !strings.Contains(text, string(e.state)) {
+						text = string(e.state) + " · " + strings.TrimSuffix(text, " · 部署成功")
 					}
-					ui.Text(text).Style(stretch, s.FontSize(13), s.MaxLines(2)).Tooltip(e.raw)
+					tip := e.raw
+					if e.result.Previous.Hash != "" {
+						tip += fmt.Sprintf("\n证书库 %s\n原指纹 %s\n目标指纹 %s", e.result.Previous.Store, e.result.Previous.Hash, e.result.Next.Hash)
+					}
+					ui.Text(text).Style(stretch, s.FontSize(13), s.MaxLines(2)).Tooltip(tip)
+					if e.state == agent.Applied && e.result.Previous.Hash != "" && !e.result.Previous.Equal(e.result.Next) {
+						a.rollbackButton(e.result)
+					}
 					copyValue("记录", e.raw)
 				})
 			}).RowHeight(58).Style(fillBody)

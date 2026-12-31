@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -31,12 +32,18 @@ const (
 func (a *Agent) setStatus(online bool, status string) {
 	a.mu.Lock()
 	a.online = online
+	if online {
+		a.contact = time.Now()
+	}
 	a.status = status
 	a.mu.Unlock()
 }
 
 // Run 在断线后指数退避，彻底退出或更换 Access Key 时立即取消旧连接。
 func (a *Agent) Run(ctx context.Context) {
+	if a.Observer {
+		return
+	}
 	if _, ok := a.Machine.(fileMachine); ok {
 		// 文件平台使用本机规则与 OpenAPI，不能向服务端注册为 Windows 设备。
 		a.runFileChecks(ctx)
@@ -47,6 +54,10 @@ func (a *Agent) Run(ctx context.Context) {
 		maintenance, stop := context.WithCancel(ctx)
 		var background sync.WaitGroup
 		background.Go(func() { a.monitorRecords(maintenance) })
+		background.Go(func() { a.monitorSites(maintenance) })
+		if a.PublishStatus != nil {
+			background.Go(func() { a.monitorRuntime(maintenance) })
+		}
 		defer func() { stop(); background.Wait() }()
 	}
 	a.runChannel(ctx, endpoint)
@@ -135,7 +146,11 @@ func (a *Agent) acceptRequest() bool {
 // registration 只声明 Windows 已实现的两项能力，不在心跳中上传网站清单。
 func (a *Agent) registration() *pb.DeploymentRegisterV2 {
 	host, _ := os.Hostname()
-	return &pb.DeploymentRegisterV2{ProtocolVersion: 2, ClientVersion: a.Version, Features: []string{"windows-desktop", "openapi-cert-v1"}, Os: "windows", Arch: runtime.GOARCH, Hostname: host, Capabilities: []*pb.DeploymentCapability{a.capability(iis), a.capability(store)}}
+	features := []string{"windows-desktop", "openapi-cert-v1"}
+	if a.elevated {
+		features = append(features, openapi.ReceiptFeature)
+	}
+	return &pb.DeploymentRegisterV2{ProtocolVersion: 2, ClientVersion: a.Version, Features: features, Os: "windows", Arch: runtime.GOARCH, Hostname: host, Capabilities: []*pb.DeploymentCapability{a.capability(iis), a.capability(store)}}
 }
 
 // capability 为资源发现响应和注册使用相同的目标模式。
@@ -156,8 +171,13 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	handshake, end := context.WithTimeout(ctx, 20*time.Second)
-	conn, _, err := websocket.Dial(handshake, base+"?clientId="+url.QueryEscape(c.ID), &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + c.Key}}, HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
+	conn, res, err := websocket.Dial(handshake, base+"?clientId="+url.QueryEscape(c.ID), &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + c.Key}}, HTTPClient: &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}})
 	end()
+	a.mu.Lock()
+	if a.config.ID == c.ID && a.config.Key == c.Key && a.config.AccountScope == c.AccountScope {
+		a.channelCheck = classifyConnection(res, err, time.Now())
+	}
+	a.mu.Unlock()
 	if err != nil {
 		return err
 	}
@@ -199,6 +219,11 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 	jobs := make(chan struct{}, 4)
 	var active sync.WaitGroup
 	defer func() { cancel(); active.Wait() }()
+	// 旧服务原样回显 features，必须收到仅服务端发送的确认才使用新回报。
+	reports := a.elevated && slices.Contains(first.GetRegister().GetFeatures(), "windows-receipts-ack-v1")
+	if reports {
+		active.Go(func() { a.monitorReceipts(ctx, c, openapi.New(c.Key)) })
+	}
 	active.Go(func() {
 		tick := time.NewTicker(30 * time.Second)
 		defer tick.Stop()
@@ -215,6 +240,7 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 					cancel()
 					return
 				}
+				a.communication()
 				if send(&pb.DeploymentRequest{Data: &pb.DeploymentRequest_Heartbeat{Heartbeat: &pb.DeploymentHeartbeat{Registration: a.registration()}}}) != nil {
 					cancel()
 					return
@@ -227,6 +253,7 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 		if err != nil {
 			return err
 		}
+		a.communication()
 		if msg.RequestId == "" {
 			continue
 		}
@@ -244,15 +271,25 @@ func (a *Agent) session(parent context.Context, c Config, base string) error {
 			active.Go(func() {
 				defer a.inflight.Done()
 				defer func() { <-jobs }()
-				work, stop := context.WithTimeout(ctx, 95*time.Second)
+				work, stop := context.WithTimeout(ctx, 70*time.Second)
 				defer stop()
 				reply := a.respond(work, c, msg)
+				if reports && reply != nil {
+					a.receiptReply(c, msg.GetExecuteRequest(), reply)
+				}
 				if reply != nil && send(reply) != nil {
 					cancel()
 				}
 			})
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
+			// 不在读循环排队等待 PowerShell，避免挤占新请求的执行预算和心跳。
+			if reply := executionReply(msg, errBusy); reply != nil {
+				if err := send(reply); err != nil {
+					return err
+				}
+			}
 		}
 	}
 }
@@ -314,11 +351,22 @@ func (a *Agent) perform(ctx context.Context, c Config, s *pb.DeploymentSelector,
 		t.Kind = "store"
 	}
 	hash, ok := c.Allowed[t.LocalRef()]
-	if !ok {
-		return errors.New("该目标未在本机授权")
+	if !ok || t.LocalRef() == "" {
+		return errUnauthorized
 	}
 	if r == nil {
+		reader, ok := a.Machine.(inspector)
+		if !ok {
+			return errors.New("当前机器无法读取计算机证书库")
+		}
+		info := reader.Inspect(ctx)
+		if info.Problem != "" {
+			return fmt.Errorf("证书库未能完整读取，%s", info.Problem)
+		}
 		if t.Kind == "iis" {
+			if !info.Administration {
+				return errors.New("缺少 IIS 管理组件，请先安装 IIS 管理工具")
+			}
 			b, err := deploy.Find(ctx, a.Machine, t.Ref)
 			if err != nil {
 				return err
@@ -326,21 +374,22 @@ func (a *Agent) perform(ctx context.Context, c Config, s *pb.DeploymentSelector,
 			if hash != b.Hash {
 				return errors.New("IIS 证书已变化，请重新授权")
 			}
+			return deploy.Confirm(ctx, a.Machine, b, nil)
 		}
-		return nil
+		return ctx.Err()
 	}
 	digest, err := hex.DecodeString(r.CertificateFingerprint)
 	taskID, parseErr := strconv.ParseInt(r.TaskId, 10, 64)
 	if err != nil || len(digest) != 32 || !openapi.ValidKey(r.CertKey) || parseErr != nil || taskID <= 0 || r.Url != "" || r.Key != "" || r.Cert != "" {
 		return errors.New("部署任务必须使用 OpenAPI 证书版本引用")
 	}
-	return a.execute(ctx, c.Key, t, r.CertKey, r.CertificateFingerprint, "", "云端任务 "+r.TaskId)
+	return a.execute(ctx, c, t, openapi.Certificate{Key: r.CertKey}, r.CertificateFingerprint, "", strconv.FormatInt(taskID, 10))
 }
 
 // respond 用信封 requestId 匹配服务端请求，绝不回显包含证书材料的请求。
 func (a *Agent) respond(ctx context.Context, session Config, msg *pb.DeploymentResponse) *pb.DeploymentRequest {
 	c, _ := a.snapshot()
-	if session.Key != c.Key {
+	if session.Key != c.Key || session.ID != c.ID || session.AccountScope != c.AccountScope {
 		return nil
 	}
 	if req := msg.GetDiscoverRequest(); req != nil {
@@ -370,21 +419,38 @@ func executionReply(msg *pb.DeploymentResponse, err error) *pb.DeploymentRequest
 		return nil
 	}
 	result := &pb.DeploymentExecutionResult{Status: pb.DeploymentExecutionResult_STATUS_SUCCESS, Message: "操作成功"}
+	if req == nil && err == nil {
+		result.Message = "计算机证书库可读，未执行写入测试"
+		if msg.GetTestRequest().GetSelector().GetDeploymentType() == iis {
+			result.Message = "证书库、IIS 绑定与当前 HTTPS 已核验，未执行写入测试"
+		}
+	}
 	if errors.Is(err, errDeploymentRecord) {
 		result.Message = err.Error()
 	} else if err != nil {
 		result.Status = pb.DeploymentExecutionResult_STATUS_FAILED
 		result.Message = err.Error()
 		result.FailureKind = pb.FailureKind_FAILURE_KIND_LOCAL_PUBLISH
-		retry := errors.Is(err, errBusy) || errors.Is(err, errPendingIIS) || errors.Is(err, context.DeadlineExceeded)
+		retry := errors.Is(err, errBusy) || errors.Is(err, errPendingIIS) || errors.Is(err, deploy.ErrIISUnconfirmed) || errors.Is(err, deploy.ErrStopped) || errors.Is(err, context.DeadlineExceeded)
 		var apiErr *openapi.Error
 		if errors.As(err, &apiErr) {
 			retry = apiErr.Code == 429 || apiErr.Code >= 500 && apiErr.Code < 600
 		}
-		result.Retryable = &retry
-		if errors.Is(err, errBusy) {
+		switch {
+		case errors.Is(err, errManual), errors.Is(err, deploy.ErrIISConflict), errors.Is(err, errUnauthorized), errors.Is(err, errTaskConflict), errors.Is(err, errAdmin):
+			result.FailureKind = pb.FailureKind_FAILURE_KIND_TARGET_UNAVAILABLE
+			retry = false
+		case errors.Is(err, deploy.ErrRestored):
+			retry = false
+		case errors.Is(err, errBusy), errors.Is(err, errOutsideWindow):
+			retry = true
 			result.FailureKind = pb.FailureKind_FAILURE_KIND_BUSY
+		case errors.Is(err, context.DeadlineExceeded):
+			result.FailureKind = pb.FailureKind_FAILURE_KIND_TIMEOUT
+		case errors.Is(err, context.Canceled):
+			result.FailureKind = pb.FailureKind_FAILURE_KIND_CANCELED
 		}
+		result.Retryable = &retry
 	}
 	if req != nil {
 		reply.Data = &pb.DeploymentRequest_ExecuteResponse{ExecuteResponse: &pb.DeploymentExecuteResponse{RequestId: msg.RequestId, Selector: req.Selector, Result: result}}

@@ -35,14 +35,15 @@ const (
 
 // Job 仅在本机文件任务存续期间持有输入。不得传入云端请求或配置序列化。
 type Job struct {
-	Cloud     openapi.Certificate // Cloud 是用户选择时的公开元数据，绝不携带账号密钥。
-	Expected  [32]byte            // Expected 在从转换结果继续导入时校验输入文件没有被替换。
-	Mode      string              // Mode 指定转换方向，决定读取哪些文件。
-	Source    string              // Source 是手动选择的证书或 PFX 路径。
-	Key       string              // Key 仅在组装 PFX 时使用，为已有 PEM 密钥文件路径。
-	Password  string              // Password 只用于加密或打开 PFX，不写入错误和日志。
-	PublicDER []byte              // PublicDER 直接导出本机证书时只允许公开 DER 数据。
-	Output    string              // Output 是新建的结果文件，禁止覆盖任何文件。
+	EnrollmentID string              // EnrollmentID 只用于把本机签发结果与已保存的 CSR 精确配对。
+	Cloud        openapi.Certificate // Cloud 是用户选择时的公开元数据，绝不携带账号密钥。
+	Expected     [32]byte            // Expected 在从转换结果继续导入时校验输入文件没有被替换。
+	Mode         string              // Mode 指定转换方向，决定读取哪些文件。
+	Source       string              // Source 是手动选择的证书或 PFX 路径。
+	Key          string              // Key 仅在组装 PFX 时使用，为已有 PEM 密钥文件路径。
+	Password     string              // Password 只用于加密或打开 PFX，不写入错误和日志。
+	PublicDER    []byte              // PublicDER 直接导出本机证书时只允许公开 DER 数据。
+	Output       string              // Output 是新建的结果文件，禁止覆盖任何文件。
 }
 
 // Extension 给文件选择器和实际写入共用同一组后缀。
@@ -194,14 +195,14 @@ func Save(ctx context.Context, j Job, api CloudReader) ([32]byte, error) {
 	if err = ctx.Err(); err != nil {
 		return empty, err
 	}
-	if err = writeNew(j.Output, data); err != nil {
+	if err = WriteNew(j.Output, data); err != nil {
 		return empty, err
 	}
 	return sha256.Sum256(data), nil
 }
 
-// writeNew 排他创建文件，失败时只清理本次创建的未完成输出。
-func writeNew(path string, data []byte) error {
+// WriteNew 排他创建证书或诊断文件，失败时只清理本次创建的未完成输出。
+func WriteNew(path string, data []byte) error {
 	dir, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return errors.New("无法打开输出目录")

@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/https-cert/deploy/native/internal/deploy"
+	"golang.org/x/sys/windows"
 )
 
 // TestUserDataProtection 用当前测试用户的 DPAPI 验证密文往返及篡改拒绝，不访问用户配置。
@@ -37,6 +38,15 @@ func TestLocalStores(t *testing.T) {
 	if info.Problem != "" {
 		t.Fatal(info.Problem)
 	}
+	// 记录实际系统构建和组件可用性，避免按桌面外观或兼容模式下的版本号猜测 Windows 版本。
+	system := windows.RtlGetVersion()
+	ftp, err := installedService("FTPSVC")
+	if err != nil {
+		t.Fatal("无法核对 FTP 角色", err)
+	}
+	t.Logf("Windows %d.%d.%d type=%d elevated=%t iis=%t management=%t ftp=%t certificates=%d",
+		system.MajorVersion, system.MinorVersion, system.BuildNumber, system.ProductType,
+		windows.GetCurrentProcessToken().IsElevated(), info.IIS, info.Administration, ftp, len(info.Items))
 	for _, item := range info.Items {
 		if item.ID.Store != "My" && item.ID.Store != "WebHosting" {
 			t.Fatal("枚举范围超出了预期的本机证书库")

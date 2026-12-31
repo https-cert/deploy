@@ -184,14 +184,15 @@ func (d *desktop) ready(ctx context.Context, atLogin bool) {
 
 // outcome 分开写操作的结果与后续列表同步，避免刷新失败导致用户重复部署。
 type outcome struct {
-	imported  string          // imported 成功导入时用于在本机清单定位准确的指纹。
-	removed   string          // removed 指向已移除的副本，避免在空搜索结果中停留。
-	state     *agent.Snapshot // state 是要发布到界面的快照。
-	success   string          // success 是短暂显示的完成提示。
-	problem   string          // problem 是需保留以便排查的错误信息。
-	connected bool            // connected 表示密钥已验证并写入。
-	savedRule string          // savedRule 表示已成功保存的证书，仅更新其对应的管理页。
-	refreshed bool            // refreshed 表示本次实际读取过证书列表。
+	batch     []agent.CertificateOutcome // batch 仅在本次操作结束后打开一次结果窗口。
+	imported  string                     // imported 成功导入时用于在本机清单定位准确的指纹。
+	removed   string                     // removed 指向已移除的副本，避免在空搜索结果中停留。
+	state     *agent.Snapshot            // state 是要发布到界面的快照。
+	success   string                     // success 是短暂显示的完成提示。
+	problem   string                     // problem 是需保留以便排查的错误信息。
+	connected bool                       // connected 表示密钥已验证并写入。
+	savedRule string                     // savedRule 表示已成功保存的证书，仅更新其对应的管理页。
+	refreshed bool                       // refreshed 表示本次实际读取过证书列表。
 }
 
 // refreshResult 仅在同一凭据下保留上次可读的证书。失败后的缓存只能用于查看。
@@ -225,6 +226,33 @@ func refreshResult(next agent.Snapshot, previous *agent.Snapshot) outcome {
 // perform 让本机偏好和立即重连无需等待全量网络请求，验证失败不丢失原账号。
 func perform(ctx context.Context, handle func(context.Context, agent.Request) agent.Snapshot, r agent.Request, previous *agent.Snapshot) outcome {
 	result := handle(ctx, r)
+	if r.Action == "csr" {
+		next := *previous
+		next.Enrollments, next.Events, next.Results = result.Enrollments, result.Events, result.Results
+		out := outcome{state: &next, problem: result.Error}
+		if out.problem == "" {
+			out.success = "已导出公开 CSR，可提交给签发机构"
+		}
+		return out
+	}
+	if r.Action == "maintenance" {
+		next := *previous
+		next.Window, next.Events, next.Results = result.Window, result.Events, result.Results
+		out := outcome{state: &next, problem: result.Error}
+		if out.problem == "" {
+			out.success = "已保存自动部署时段"
+		}
+		return out
+	}
+	if r.Action == "audit" || r.Action == "monitoring" {
+		next := *previous
+		next.Audit, next.Monitoring = result.Audit, result.Monitoring
+		out := outcome{state: &next, problem: result.Error}
+		if result.Error == "" && r.Action == "monitoring" {
+			out.success = "已保存巡检设置"
+		}
+		return out
+	}
 	if r.Action == "retryStartup" || r.Action == "resetStartup" {
 		out := outcome{state: &result, problem: result.Error}
 		if result.Error == "" {
@@ -240,6 +268,7 @@ func perform(ctx context.Context, handle func(context.Context, agent.Request) ag
 		next := *previous
 		next.StartupEnabled, next.StartupProblem = result.StartupEnabled, result.StartupProblem
 		next.StartupVersion = result.StartupVersion
+		next.Runtime, next.ServiceRunning = result.Runtime, result.ServiceRunning
 		out := outcome{state: &next, problem: result.Error}
 		if result.Error == "" {
 			out.success = "已关闭开机自动部署"
@@ -251,13 +280,33 @@ func perform(ctx context.Context, handle func(context.Context, agent.Request) ag
 		}
 		return out
 	}
-	if r.Action == "import" || r.Action == "remove" {
+	if len(r.Batch) > 0 || r.Action == "import" || r.Action == "remove" || r.Action == "retain" || r.Action == "release" || r.Action == "deployInstalled" || r.Action == "reviewDeployment" || r.Action == "closeDeployment" {
 		// 本机操作成功与否都重新枚举，不依赖云端登录或证书下载服务。
 		local := handle(ctx, agent.Request{Action: "local"})
 		next := *previous
 		next.Local, next.Sites, next.SiteError = local.Local, local.Sites, local.SiteError
 		next.Installed, next.Events = local.Installed, local.Events
+		next.Enrollments = local.Enrollments
+		next.Results, next.Allowed = local.Results, local.Allowed
+		next.ExternalReferences, next.ReferenceProblem = local.ExternalReferences, local.ReferenceProblem
+		next.Protected, next.ProtectionError, next.Pending, next.DeployProblem = local.Protected, local.ProtectionError, local.Pending, local.DeployProblem
 		out := outcome{state: &next, problem: strings.TrimSpace(result.Error + result.StoreWarning + "  " + local.Error)}
+		out.batch = result.Batch
+		if result.Error == "" && r.Action == "retain" {
+			out.success = "已保留此版本用于回退"
+		}
+		if result.Error == "" && r.Action == "release" {
+			out.success = "已解除此账号的版本保留"
+		}
+		if result.Error == "" && r.Action == "deployInstalled" {
+			out.success = "已切换本机证书并核实 HTTPS"
+		}
+		if result.Error == "" && r.Action == "reviewDeployment" {
+			out.success = "已完成本机复查"
+		}
+		if result.Error == "" && r.Action == "closeDeployment" {
+			out.success = "已结束保护，证书与绑定保持原状"
+		}
 		if result.Error == "" && r.Action == "import" && r.Import != nil {
 			out.imported = identityKey(r.Import.Info.ID)
 			out.success = "已导入计算机个人证书库"
@@ -302,6 +351,7 @@ func perform(ctx context.Context, handle func(context.Context, agent.Request) ag
 		// 规则按设备独立同步，不能覆盖本机数据或把证书列表的刷新时间提前。
 		next := *previous
 		next.Status, next.Online = result.Status, result.Online
+		next.Runtime = result.Runtime
 		next.Rules, next.RulesLoaded = result.Rules, result.RulesLoaded
 		next.RuleError, next.DeviceDisabled = result.RuleError, result.DeviceDisabled
 		return outcome{state: &next, problem: result.Error}
@@ -311,7 +361,11 @@ func perform(ctx context.Context, handle func(context.Context, agent.Request) ag
 		next := *previous
 		next.Local, next.Sites, next.SiteError = result.Local, result.Sites, result.SiteError
 		next.Installed = result.Installed
+		next.Enrollments = result.Enrollments
 		next.Events = result.Events
+		next.Results, next.Allowed = result.Results, result.Allowed
+		next.ExternalReferences, next.ReferenceProblem = result.ExternalReferences, result.ReferenceProblem
+		next.Protected, next.ProtectionError, next.Pending, next.DeployProblem = result.Protected, result.ProtectionError, result.Pending, result.DeployProblem
 		if next.Directory != "" {
 			next.Rules, next.FileRules = result.Rules, result.FileRules
 			next.LastFileCheck, next.FileProblem = result.LastFileCheck, result.FileProblem
@@ -324,7 +378,13 @@ func perform(ctx context.Context, handle func(context.Context, agent.Request) ag
 	if r.Action == "connect" && result.Error != "" {
 		return outcome{state: previous, problem: result.Error}
 	}
-	note := map[string]string{"allow": "已授权该目标", "deny": "已撤销授权", "connect": "Access Key 验证通过", "deploy": "本机部署已完成", "save": "云端规则已保存", "preferences": "已保存刷新间隔", "reconnect": "已请求重新连接"}[r.Action]
+	note := map[string]string{"allow": "已授权该目标", "deny": "已撤销授权", "connect": "Access Key 验证通过", "save": "云端规则已保存", "preferences": "已保存刷新间隔", "reconnect": "已请求重新连接"}[r.Action]
+	if r.Action == "deploy" {
+		note = "已核实 IIS 绑定和本机 HTTPS 证书"
+		if r.Target.Kind == "store" {
+			note = "已核实计算机证书库中的证书和私钥"
+		}
+	}
 	if result.Temporary && r.Action == "preferences" {
 		note = "已调整本次会话的刷新间隔"
 	}
@@ -406,6 +466,9 @@ func (a *app) applyOutcome(out outcome, now time.Time) {
 		a.updated.Set(now)
 	}
 	a.state.Set(out.state)
+	if len(out.batch) > 0 && !a.modalOpen() {
+		a.batch.Set(&batchSelection{results: out.batch})
+	}
 	if out.imported != "" {
 		a.localFilter.Set(allLocal)
 		a.localQuery.Set("")
@@ -439,6 +502,7 @@ func (d *desktop) bind(parent context.Context) {
 	ctx, cancel := context.WithCancel(parent)
 	ui.OnCleanup(cancel)
 	d.bindFiles(ctx)
+	d.bindDiagnostics(ctx)
 	lastAttempt := time.Now()
 	var lastRules time.Time
 	a.submit = func(r agent.Request) {
@@ -449,10 +513,17 @@ func (d *desktop) bind(parent context.Context) {
 		a.busy.Set(true)
 		a.activity.Set(map[string]string{
 			"local": "正在读取本机证书…", "import": "正在导入证书…", "remove": "正在移除本机证书…",
+			"csr":        "正在处理本机证书请求…",
+			"batchCheck": "正在核对引用…", "batchRemove": "正在逐项复核和移除…", "batchRetain": "正在保留版本…", "batchAdopt": "正在纳入本机管理…",
 			"publish": "正在部署证书文件…", "subscribe": "正在部署并启用续签…", "unpublish": "正在移除部署链接…", "pauseFile": "正在暂停…", "resumeFile": "正在恢复…", "forgetFile": "正在解除本机关联…",
 			"rules": "正在同步规则…", "refresh": "正在刷新…", "allow": "正在授权…", "deny": "正在撤销…",
 			"connect": "正在验证密钥…", "deploy": "正在部署…", "save": "正在保存规则…",
 			"preferences": "正在保存…", "reconnect": "正在重连…",
+			"reviewDeployment": "正在复查本机部署…", "closeDeployment": "正在确认人工处理结果…",
+			"deployInstalled": "正在切换证书并核验 HTTPS…",
+			"audit":           "正在检查本机 HTTPS…", "monitoring": "正在保存巡检设置…",
+			"maintenance": "正在保存自动部署时段…",
+			"retain":      "正在保留证书版本…", "release": "正在解除版本保留…",
 			"enableStartup": "正在开启开机自动部署…", "disableStartup": "正在关闭开机自动部署…",
 			"retryStartup": "正在重新检测配置…", "resetStartup": "正在备份并关闭服务…", "repairStartup": "正在修复开机部署服务…",
 		}[r.Action])
@@ -492,6 +563,12 @@ func (d *desktop) bind(parent context.Context) {
 			d.tray.SetToolTip(tip)
 		})
 	}
+	ui.Watch(func() time.Time { return a.state.Get().Audit.At }, func(at, last time.Time) {
+		snap := a.state.Peek()
+		if !at.Equal(last) && snap.Audit.Notice != "" && !snap.Monitoring.Muted {
+			window.AddToast(ui.Toast{ID: "site-audit", Title: snap.Audit.Notice, Timeout: 6 * time.Second})
+		}
+	})
 	if a.state.Peek().ID != "" {
 		a.submit(agent.Request{Action: "refresh"})
 	}
@@ -530,8 +607,12 @@ func (d *desktop) bind(parent context.Context) {
 					old := a.state.Peek()
 					if fresh.Online != old.Online || fresh.DeployProblem != old.DeployProblem || !slices.Equal(fresh.Events, old.Events) || refreshDue(old, lastAttempt, time.Now()) {
 						a.submit(agent.Request{Action: "refresh"})
-					} else if fresh.StartupProblem != old.StartupProblem || fresh.StartupVersion != old.StartupVersion || fresh.Status != old.Status || fresh.FileProblem != old.FileProblem || !fresh.LastFileCheck.Equal(old.LastFileCheck) {
+					} else if fresh.StartupProblem != old.StartupProblem || fresh.StartupVersion != old.StartupVersion || fresh.Status != old.Status || fresh.FileProblem != old.FileProblem || !fresh.LastFileCheck.Equal(old.LastFileCheck) || runtimeChanged(fresh, old) {
 						next := *old
+						next.Audit, next.Monitoring = fresh.Audit, fresh.Monitoring
+						next.Runtime, next.ServiceRunning = fresh.Runtime, fresh.ServiceRunning
+						next.DeviceDisabled = fresh.DeviceDisabled
+						next.Pending, next.Protected, next.ProtectionError = fresh.Pending, fresh.Protected, fresh.ProtectionError
 						next.StartupProblem, next.StartupVersion = fresh.StartupProblem, fresh.StartupVersion
 						next.Status = fresh.Status
 						next.FileProblem, next.LastFileCheck = fresh.FileProblem, fresh.LastFileCheck
@@ -541,4 +622,11 @@ func (d *desktop) bind(parent context.Context) {
 			}
 		}
 	})
+}
+
+// runtimeChanged 忽略单纯采样时间刷新，避免每三秒重建设置控件。
+func runtimeChanged(fresh agent.Snapshot, old *agent.Snapshot) bool {
+	left, right := fresh.Runtime, old.Runtime
+	left.Sampled, right.Sampled = time.Time{}, time.Time{}
+	return left != right || fresh.DeviceDisabled != old.DeviceDisabled || !fresh.Audit.At.Equal(old.Audit.At) || fresh.ServiceRunning != old.ServiceRunning || !slices.Equal(fresh.Pending, old.Pending) || !slices.Equal(fresh.Protected, old.Protected) || fresh.ProtectionError != old.ProtectionError
 }

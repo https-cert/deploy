@@ -49,6 +49,10 @@ func fieldGroup(fields ...dialogField) {
 
 // dialogs 共用遮罩和焦点管理。Esc、遮罩、关闭按钮和取消按钮均不会提交请求。
 func (a *app) dialogs() {
+	ui.Dialog(a.csrOpen, a.csrDialog)
+	ui.DialogFor(a.windowDraft, a.windowDialog)
+	ui.DialogFor(a.batch, a.batchDialog)
+	ui.DialogFor(a.report, a.reportDialog)
 	ui.DialogFor(a.detail, a.certificateDetails)
 	ui.DialogFor(a.localDetail, a.localCertificateDetails)
 	ui.DialogFor(a.pending, a.confirmDialog)
@@ -62,7 +66,7 @@ func (a *app) dialogs() {
 func (a *app) confirmDialog(p *confirmation, panel ui.Element) {
 	dismiss := func() { a.pending.Set(nil) }
 	heading, icon := p.title, shieldIcon
-	destructive := p.request.Action == "resetStartup" || p.request.Action == "unpublish" || p.request.Action == "forgetFile" || p.request.Action == "deny" || p.request.Previous != nil
+	destructive := p.request.Action == "batchRemove" || p.request.Action == "release" || p.request.Action == "closeDeployment" || p.request.Action == "resetStartup" || p.request.Action == "unpublish" || p.request.Action == "forgetFile" || p.request.Action == "deny" || p.request.Previous != nil
 	switch p.request.Action {
 	case "deploy":
 		heading, icon = "部署证书到本机", serverIcon

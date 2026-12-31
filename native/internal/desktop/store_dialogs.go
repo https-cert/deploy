@@ -70,6 +70,18 @@ func (a *app) reviewImport(plan *agent.ImportPlan, panel ui.Element) {
 	if plan.CertKey != "" {
 		source = "ANSSL 云端 · " + plan.CertKey
 	}
+	if plan.EnrollmentID != "" {
+		title, action = "安装 CSR 签发结果", "确认安装"
+		scope = "已核对机器公钥、申请域名和受信任链。安装中间证书后，将网站证书关联到原机器密钥。"
+		material, source = "证书和原机器密钥关联", "本机 CSR · "+plan.EnrollmentID
+		if plan.Upgrade {
+			scope = "个人库已有这张公开证书，将为它关联申请时生成的机器密钥。"
+		}
+		if plan.RecordOnly {
+			title, action = "复查已安装的签发结果", "确认复查"
+			scope = "已找到相同证书和关联的私钥。本次复查私钥及中间链，验证通过后补记安装结果。"
+		}
+	}
 	dialogFrame(panel, title, "取消导入预览", certIcon, false, dismiss, func() {
 		path, impact := "LocalMachine\\My（个人）", "本次不更改 IIS 绑定和云端规则。"
 		if snap := a.state.Peek(); snap.Directory != "" {

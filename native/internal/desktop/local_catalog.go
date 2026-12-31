@@ -17,15 +17,22 @@ const (
 	localManual   = "手动导入"
 	localInIIS    = "IIS 已绑定"
 	localExpired  = "已过期"
+	localAdopted  = "第三方纳管"
+	localRetained = "已保留"
+	localReplaced = "已替换"
+	localUnused   = "未发现引用"
 )
 
 // localRow 将已安装证书、最近部署凭据与当前可见的站点分开，不能用相同域名冒充指纹匹配。
 type localRow struct {
-	cert    deploy.LocalCertificate // cert 为此存储中的某一个版本。
-	receipt agent.Receipt           // receipt 只有成功部署记录命中存储和指纹时才存在。
-	sites   []string                // sites 是当前引用相同证书的 IIS 站点及地址。
-	usage   string                  // usage 只描述 IIS，不推断其他服务是否使用此证书。
-	search  string                  // search 包括备用域名、指纹、站点名和证书标识。
+	retained bool                    // retained 仅在本账号主动保留时为真。
+	replaced bool                    // replaced 按历史部署与原绑定实际版本判定。
+	unused   bool                    // unused 仅表示受支持的引用检查均已完成。
+	cert     deploy.LocalCertificate // cert 为此存储中的某一个版本。
+	receipt  agent.Receipt           // receipt 只有成功部署记录命中存储和指纹时才存在。
+	sites    []string                // sites 是当前引用相同证书的 IIS 站点及地址。
+	usage    string                  // usage 只描述 IIS，不推断其他服务是否使用此证书。
+	search   string                  // search 包括备用域名、指纹、站点名和证书标识。
 }
 
 // iisState 组件未安装、未提权、读取失败和确实没有 HTTPS 绑定分别展示。
@@ -60,6 +67,21 @@ func localIndex(snap *agent.Snapshot) []localRow {
 		history[identityKey(r.ID)] = r
 	}
 	uses := map[string][]string{}
+	replaced := map[string]bool{}
+	for _, id := range agent.ReplacedVersions(snap) {
+		replaced[identityKey(id)] = true
+	}
+	protected := map[string]bool{}
+	retained := map[string]bool{}
+	for _, item := range snap.Protected {
+		k := identityKey(item.ID)
+		protected[k] = true
+		retained[k] = retained[k] || item.Retained
+	}
+	for _, item := range snap.ExternalReferences {
+		protected[identityKey(item.ID)] = true
+	}
+	checked := !snap.ReadOnly && snap.Directory == "" && snap.ReferenceProblem == "" && snap.ProtectionError == "" && snap.SiteError == "" && snap.Local.Problem == "" && (!snap.Local.IIS || snap.Local.Administration)
 	for _, b := range snap.Sites {
 		hash := cmp.Or(b.BoundHash, b.Hash)
 		if hash == "" {
@@ -71,11 +93,18 @@ func localIndex(snap *agent.Snapshot) []localRow {
 			endpoint = fmt.Sprintf("%s:%d", b.Host, b.Port)
 		}
 		uses[k] = append(uses[k], b.Site+" · "+endpoint)
+		if b.Hash != "" && !strings.EqualFold(hash, b.Hash) {
+			stored := identityKey(deploy.Identity{Store: b.Store, Hash: b.Hash})
+			uses[stored] = append(uses[stored], b.Site+" · "+endpoint)
+		}
 	}
 	rows := make([]localRow, 0, len(snap.Local.Items))
 	for _, cert := range snap.Local.Items {
 		id := identityKey(cert.ID)
 		item := localRow{cert: cert, receipt: history[id], sites: uses[id]}
+		item.retained = retained[id]
+		item.replaced = replaced[id]
+		item.unused = checked && len(item.sites) == 0 && !protected[id] && cert.Website
 		switch {
 		case snap.Directory != "" && cert.Active:
 			item.usage = "正在引用"
@@ -115,6 +144,22 @@ func localResults(rows []localRow, query, filter string, now time.Time) []localR
 			continue
 		}
 		switch filter {
+		case localAdopted:
+			if !r.receipt.Adopted {
+				continue
+			}
+		case localRetained:
+			if !r.retained {
+				continue
+			}
+		case localUnused:
+			if !r.unused {
+				continue
+			}
+		case localReplaced:
+			if !r.replaced {
+				continue
+			}
 		case "正在引用":
 			if !r.cert.Active {
 				continue

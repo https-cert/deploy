@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,15 +35,84 @@ func (m *blockedInventory) List(ctx context.Context) ([]deploy.Binding, error) {
 	}
 }
 
+// blockedSwitch 在新指纹已切换、实际握手尚未执行时接收交接请求。
+type blockedSwitch struct {
+	*recoveryMachine               // recoveryMachine 记录导入、切换、回滚及验证次数。
+	entered          chan struct{} // entered 通知通道测试已走到最容易中断的阶段。
+	finish           chan struct{} // finish 允许原任务继续验证。
+}
+
+// Switch 仅在首次成功换证后暂停，允许故障路径正常回滚。
+func (m *blockedSwitch) Switch(ctx context.Context, b deploy.Binding, hash string) error {
+	if err := m.recoveryMachine.Switch(ctx, b, hash); err != nil {
+		return err
+	}
+	select {
+	case <-m.entered:
+		return nil
+	default:
+		close(m.entered)
+	}
+	select {
+	case <-m.finish:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestDeploymentHandoff 核对接管时的真实消息顺序及落盘状态，避免只检查只读发现流程。
+func TestDeploymentHandoff(t *testing.T) {
+	for _, mode := range []string{"normal", "offline"} {
+		t.Run(mode, func(t *testing.T) {
+			a, machine, journal, msg := testDeployment(mode, true)
+			m := &blockedSwitch{recoveryMachine: machine, entered: make(chan struct{}), finish: make(chan struct{})}
+			a.Machine = m
+			msg.ClientId = a.config.ID
+			raw, err := protojson.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reply := handoffRequest(t, a, string(raw), m.entered, m.finish)
+			result := reply.GetExecuteResponse().GetResult()
+			c, state := a.snapshot()
+			if result == nil || len(c.Results) != 1 || m.downloads != 1 {
+				t.Fatal("交接后任务缺失或重复执行", result, c.Results, m.downloads)
+			}
+			if mode == "offline" {
+				if !result.GetRetryable() || c.Results[0].State != Unconfirmed || len(journal.rows) != 1 || len(state.Protected) != 2 || !slices.Equal(m.calls, []string{"import", "switch", "new", "switch", "old"}) {
+					t.Fatal("回滚尚未确认时丢失证书保护", result, c.Results, m.calls)
+				}
+				return
+			}
+			if result.Status != pb.DeploymentExecutionResult_STATUS_SUCCESS || c.Results[0].State != Applied || len(c.Tasks) != 1 || len(journal.rows) != 0 || !slices.Equal(m.calls, []string{"import", "switch", "new"}) {
+				t.Fatal("交接时换证未完成或发生重复写入", result, c.Results, m.calls)
+			}
+		})
+	}
+}
+
 // TestChannelHandoff 通过回环 WebSocket 检查接管时拒接新任务、发回原结果和主动断开连接的顺序。
 func TestChannelHandoff(t *testing.T) {
 	a, inventory := testAgent()
 	m := &blockedInventory{inventoryMachine: inventory, entered: make(chan struct{}), finish: make(chan struct{})}
 	a.Machine = m
+	req := handoffRequest(t, a, `{"clientId":"test-device","requestId":"first","discoverRequest":{"selector":{"provider":"PROVIDER_ANSSL_CLI","deploymentType":27},"includeResources":true}}`, m.entered, m.finish)
+	if len(req.GetDiscoverResponse().GetCapability().GetResources()) != 1 {
+		t.Fatal("在途查询没有正常上报", req)
+	}
+}
+
+// handoffRequest 让两类在途任务经过同一 WebSocket 会话，等待原通道退出后再读取最终状态。
+func handoffRequest(t *testing.T, a *Agent, body string, entered <-chan struct{}, finish chan<- struct{}) *pb.DeploymentRequest {
+	t.Helper()
 	handoff := make(chan struct{})
 	a.Handoff = handoff
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	// 测试看门狗只在卡住时取消，保留客户端实际的 70 秒预算及切换前的 30 秒检查。
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
+	watch := time.AfterFunc(5*time.Second, cancel)
+	defer watch.Stop()
 	conns := make(chan *websocket.Conn, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := websocket.Accept(w, r, nil)
@@ -90,9 +160,9 @@ func TestChannelHandoff(t *testing.T) {
 		t.Fatal("通道未注册")
 	}
 	send(`{"clientId":"test-device","register":{"protocolVersion":2}}`)
-	send(`{"clientId":"test-device","requestId":"first","discoverRequest":{"selector":{"provider":"PROVIDER_ANSSL_CLI","deploymentType":27},"includeResources":true}}`)
+	send(body)
 	select {
-	case <-m.entered:
+	case <-entered:
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
@@ -117,9 +187,9 @@ func TestChannelHandoff(t *testing.T) {
 	if result := req.GetExecuteResponse().GetResult(); req.RequestId != "next" || result.GetFailureKind() != pb.FailureKind_FAILURE_KIND_BUSY || !result.GetRetryable() {
 		t.Fatal("接管期间未通知重试", req)
 	}
-	close(m.finish)
+	close(finish)
 	req = read()
-	if req.RequestId != "first" || len(req.GetDiscoverResponse().GetCapability().GetResources()) != 1 {
+	if req.RequestId != "first" {
 		t.Fatal("在途任务没有正常上报", req)
 	}
 	select {
@@ -127,4 +197,5 @@ func TestChannelHandoff(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("通道未正常交出")
 	}
+	return req
 }

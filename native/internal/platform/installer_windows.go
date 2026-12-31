@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/egoist/mygo"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
@@ -55,6 +56,9 @@ func runInstaller(action, version string) error {
 	if err != nil || !state.Enabled {
 		return err
 	}
+	if state.Version != "" && mygo.CompareUpdateVersions(state.Version, version) > 0 {
+		return errors.New("后台服务版本较新，请使用匹配的安装程序")
+	}
 	if (action == checkUpgrade || action == syncService) && !state.Outdated {
 		return nil
 	}
@@ -68,6 +72,11 @@ func runInstaller(action, version string) error {
 	default:
 		return errors.New("不支持的维护命令")
 	}
+	lease, err := lockAccount(b.user)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
 	if err = b.take(); err != nil {
 		return err
 	}

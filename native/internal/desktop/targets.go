@@ -3,7 +3,9 @@ package desktop
 import (
 	"cmp"
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -46,6 +48,11 @@ func destinations(snap *agent.Snapshot, cert openapi.Certificate, key string) []
 		}
 		hash, ok := snap.Allowed[d.id]
 		d.granted = ok
+		if slices.ContainsFunc(snap.Pending, func(p agent.RecoveryItem) bool { return p.Ref == d.id }) {
+			d.reason = "上次部署待核验，请先到连接设置中复查。"
+			d.site.Reason = d.reason
+			preferred = false
+		}
 		d.ready = ok && !d.missing && d.site.Reason == "" && hash == d.site.Hash
 		if preferred {
 			best = append(best, d)
@@ -58,7 +65,7 @@ func destinations(snap *agent.Snapshot, cert openapi.Certificate, key string) []
 		if reason == "" && cert.Key != "" && !deploy.Matches(cert, b.Host) {
 			reason = "所选证书未覆盖此主机名，请更换证书。"
 		}
-		name := fmt.Sprintf("%s:%d", b.Host, b.Port)
+		name := net.JoinHostPort(b.Host, strconv.Itoa(b.Port))
 		if b.Host == "" {
 			name = b.Info
 		}
@@ -102,6 +109,11 @@ func (d destination) displayName() string {
 
 // confirmationFields 按实际目标列出待核对的值。目标授权与证书无关，不应显示成仅授权某张证书。
 func (d destination) confirmationFields(domain, algorithm string) []dialogField {
+	return d.appendTarget(certificateFields(domain, algorithm))
+}
+
+// certificateFields 汇总云端记录信息，部署确认时随后追加该次下载的具体版本。
+func certificateFields(domain, algorithm string) []dialogField {
 	var fields []dialogField
 	if domain != "" {
 		label := "证书域名"
@@ -114,18 +126,43 @@ func (d destination) confirmationFields(domain, algorithm string) []dialogField 
 	if algorithm != "" {
 		fields = append(fields, dialogField{"密钥算法", algorithm})
 	}
+	return fields
+}
+
+// appendTarget 将本次操作的绑定信息连续展示，区分同名但地址或端口不同的站点。
+func (d destination) appendTarget(fields []dialogField) []dialogField {
 	switch {
 	case d.id == "store":
 		return append(fields, dialogField{"部署目标", d.displayName()})
 	case d.missing:
 		return append(fields, dialogField{"历史绑定", d.id})
 	default:
-		address := fmt.Sprintf("%s:%d", d.site.IP, d.site.Port)
+		address := net.JoinHostPort(d.site.IP, strconv.Itoa(d.site.Port))
 		if d.site.IP == "*" {
 			address = fmt.Sprintf("全部 IP 地址，端口 %d", d.site.Port)
 		}
 		return append(fields, dialogField{"IIS 站点", d.site.Site}, dialogField{"主机名", d.site.Host}, dialogField{"监听地址", address})
 	}
+}
+
+// deploymentFields 只在实际部署前核对版本，授权与关联规则仍按目标或证书标识确认。
+func (d destination) deploymentFields(cert openapi.Certificate) []dialogField {
+	fields := certificateFields(cert.Domain, cert.Algorithm)
+	if cert.NotAfter != "" {
+		fields = append(fields, dialogField{"新到期日", dateOnly(cert.NotAfter)})
+	}
+	if cert.Version.Chain != "" {
+		fields = append(fields, dialogField{"目标链", "SHA-256 · " + cert.Version.Chain})
+	}
+	fields = d.appendTarget(fields)
+	if d.id != "store" {
+		mode := "按 IP 绑定"
+		if d.site.Flags&1 != 0 {
+			mode = "SNI"
+		}
+		fields = append(fields, dialogField{"证书库", `LocalMachine\` + d.site.Store + " · " + mode}, dialogField{"原指纹", d.site.Hash})
+	}
+	return fields
 }
 
 // targets 保持证书上下文可见，将查找和实际操作分到两个独立滚动区域。
@@ -307,7 +344,7 @@ func (a *app) targetPanel(snap *agent.Snapshot, cert openapi.Certificate, key st
 			metadata("目标 ID", d.id, true)
 		default:
 			metadata("站点", d.site.Site, false)
-			metadata("监听地址", d.site.IP+fmt.Sprintf(":%d", d.site.Port)+`  ·  LocalMachine\`+d.site.Store, false)
+			metadata("监听地址", net.JoinHostPort(d.site.IP, strconv.Itoa(d.site.Port))+`  ·  LocalMachine\`+d.site.Store, false)
 			metadata("当前到期日", dateOnly(d.site.Expires), false)
 			metadata("证书指纹", cmp.Or(d.site.BoundHash, d.site.Hash), true)
 		}
@@ -320,12 +357,12 @@ func (a *app) targetPanel(snap *agent.Snapshot, cert openapi.Certificate, key st
 		ui.Row().Style(row, ruleLine, s.PaddingBottom(16)).Children(func() {
 			ui.Text("仅执行一次，不改变自动部署规则。").Style(muted, stretch)
 			ui.PrimaryButton("本机部署").Style(control).Disabled(a.busy).OnClick(func() {
-				note := "将更新此 IIS 绑定并验证 HTTPS 证书。云端规则保持不变。"
+				note := "仅更新此绑定并核验实际 HTTPS。若新证书未生效，将在确认绑定归属后尝试恢复原证书。"
 				if d.id == "store" {
 					note = "仅导入证书和私钥。现有 IIS 绑定和云端规则保持不变。"
 				}
-				a.ask("确认部署", note, agent.Request{Action: "deploy", Target: d.target, Hash: d.site.Hash, CertKey: cert.Key},
-					d.confirmationFields(cert.Domain, cert.Algorithm)...)
+				a.ask("确认部署", note, agent.Request{Action: "deploy", Target: d.target, Hash: d.site.Hash, CertKey: cert.Key, Certificate: cert},
+					d.deploymentFields(cert)...)
 			})
 		})
 	}

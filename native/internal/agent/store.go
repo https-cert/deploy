@@ -26,21 +26,25 @@ type storeMachine interface {
 
 // ImportPlan 公开字段用于确认界面，私有材料最长保留五分钟，不进入快照或本机配置。
 type ImportPlan struct {
-	Info    deploy.LocalCertificate // Info 是待导入的公开证书信息。
-	Upgrade bool                    // Upgrade 表示现有副本只有公开证书，用户须确认补充私钥。
-	CertKey string                  // CertKey 只在直接从云端导入时关联当前设备的证书。
-	mu      sync.Mutex              // mu 使确认、取消和过期处理互斥。
-	timer   *time.Timer             // timer 防止长时间打开弹窗导致密钥滞留。
-	payload *importPayload          // payload 在确认或取消时销毁，外部无法取出其中的密钥。
+	EnrollmentID string                  // EnrollmentID 仅用于展示已匹配的本机 CSR。
+	RecordOnly   bool                    // RecordOnly 表示系统已有对应私钥与证书，本次只复查并补记。
+	Info         deploy.LocalCertificate // Info 是待导入的公开证书信息。
+	Upgrade      bool                    // Upgrade 表示现有副本只有公开证书，用户须确认补充私钥。
+	CertKey      string                  // CertKey 只在直接从云端导入时关联当前设备的证书。
+	mu           sync.Mutex              // mu 使确认、取消和过期处理互斥。
+	timer        *time.Timer             // timer 防止长时间打开弹窗导致密钥滞留。
+	payload      *importPayload          // payload 在确认或取消时销毁，外部无法取出其中的密钥。
 }
 
 // importPayload 固定确认前已验证的完整内容，避免二次读文件或二次下载造成变更。
 type importPayload struct {
-	bundle         *deploy.Bundle // bundle 是已验证的叶证书、私钥和中间证书。
-	upgrade        bool           // upgrade 绑定用户核对时的证书库状态。
-	certKey        string         // certKey 是下载时的公开证书标识。
-	accountVersion uint64         // accountVersion 约束云端材料的账号生命周期。
-	expires        time.Time      // expires 在确认时也检查，定时器延迟不能延长有效期。
+	enrollment     *deploy.Enrollment // enrollment 固定签发申请，拒绝重新使用已处理的 CSR。
+	recordOnly     bool               // recordOnly 固定已安装状态，补记不得重写系统。
+	bundle         *deploy.Bundle     // bundle 是已验证的叶证书、私钥和中间证书。
+	upgrade        bool               // upgrade 绑定用户核对时的证书库状态。
+	certKey        string             // certKey 是下载时的公开证书标识。
+	accountVersion uint64             // accountVersion 约束云端材料的账号生命周期。
+	expires        time.Time          // expires 在确认时也检查，定时器延迟不能延长有效期。
 }
 
 // take 只允许消费一次预览，无论写入成功与否均不得重放。
@@ -89,6 +93,9 @@ func (a *Agent) PrepareImport(ctx context.Context, j convert.Job) (*ImportPlan, 
 	if !a.elevated {
 		return nil, errAdmin
 	}
+	if j.EnrollmentID != "" {
+		return a.prepareIssued(ctx, j)
+	}
 	api, version, err := a.cloudInput(j)
 	if err != nil {
 		return nil, err
@@ -110,15 +117,20 @@ func (a *Agent) storeName() string {
 
 // stage 读取现有副本并确定本次会新增证书还是补全私钥，不能用公开证书覆盖已有私钥。
 func (a *Agent) stage(ctx context.Context, b *deploy.Bundle, key string, version uint64) (*ImportPlan, error) {
+	return a.stageImport(ctx, b, key, version, nil)
+}
+
+// stageImport 本机申请和普通导入使用同一份限时预览，执行前再次检查原副本。
+func (a *Agent) stageImport(ctx context.Context, b *deploy.Bundle, key string, version uint64, enrollment *deploy.Enrollment) (*ImportPlan, error) {
 	m, ok := a.Machine.(storeMachine)
 	if !ok || b == nil || b.Leaf == nil {
 		return nil, errors.New("无法准备本机证书导入")
 	}
-	info, err := deploy.ParseLocal(a.storeName(), b.Leaf.Raw, b.Key != nil)
+	info, err := deploy.ParseLocal(a.storeName(), b.Leaf.Raw, b.Key != nil || enrollment != nil)
 	if err != nil || !info.Website || info.ID.Hash != b.Hash {
 		return nil, errors.New("无法确认要导入的网站证书")
 	}
-	upgrade, err := importState(m.Inspect(ctx), info)
+	upgrade, recordOnly, err := previewState(m.Inspect(ctx), info, enrollment != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -128,29 +140,32 @@ func (a *Agent) stage(ctx context.Context, b *deploy.Bundle, key string, version
 	info.DER = bytes.Clone(info.DER)
 	const lifetime = 5 * time.Minute
 	plan := &ImportPlan{Info: info, Upgrade: upgrade, CertKey: key, payload: &importPayload{bundle: b, upgrade: upgrade, certKey: key, accountVersion: version, expires: time.Now().Add(lifetime)}}
+	if enrollment != nil {
+		plan.EnrollmentID, plan.RecordOnly = enrollment.ID, recordOnly
+		plan.payload.enrollment, plan.payload.recordOnly = enrollment, recordOnly
+	}
 	plan.timer = time.AfterFunc(lifetime, plan.Discard)
 	return plan, nil
 }
 
-// importState 已存在且具备相同能力的副本不重复导入，补私钥必须是完全相同的证书。
-func importState(inv deploy.LocalInventory, info deploy.LocalCertificate) (bool, error) {
+// previewState 在预览和提交时复用同一份判断。只有原 CSR 已安装的唯一副本可以走补记路径。
+func previewState(inv deploy.LocalInventory, info deploy.LocalCertificate, issued bool) (upgrade, recordOnly bool, err error) {
 	if inv.Problem != "" {
-		return false, errors.New("证书库未能完整读取，无法确认是否已有此证书。" + inv.Problem)
+		return false, false, errors.New("证书库未能完整读取，无法确认是否已有此证书。" + inv.Problem)
 	}
-	upgrade := false
 	for _, item := range inv.Items {
 		if !item.ID.Equal(info.ID) {
 			continue
 		}
-		if upgrade || !bytes.Equal(item.DER, info.DER) {
-			return false, errors.New("证书库中存在指纹冲突，请先在系统证书库核对")
+		if upgrade || recordOnly || !bytes.Equal(item.DER, info.DER) || issued && !item.Website {
+			return false, false, errors.New("证书库中存在指纹冲突，请先在系统证书库核对")
 		}
-		if item.HasKey || !info.HasKey {
-			return false, errors.New("本机已存在这张证书，无需重复导入")
+		if !info.HasKey || item.HasKey && !issued {
+			return false, false, errors.New("本机已存在这张证书，无需重复导入")
 		}
-		upgrade = true
+		upgrade, recordOnly = !item.HasKey, item.HasKey
 	}
-	return upgrade, nil
+	return upgrade, recordOnly, nil
 }
 
 // RemovalProblem 与界面复用同一套阻止原因，提交时再用刚读取的快照核对一次。
@@ -166,6 +181,15 @@ func RemovalProblem(s *Snapshot, cert deploy.LocalCertificate) string {
 		return "本机证书库未能完整读取，请刷新后再试"
 	case s.SiteError != "" || s.Local.IIS && !s.Local.Administration:
 		return "无法核对 IIS 绑定，请检查 IIS 管理组件和权限"
+	case s.ProtectionError != "":
+		return s.ProtectionError
+	case s.ReferenceProblem != "":
+		return s.ReferenceProblem
+	}
+	for _, item := range s.Protected {
+		if item.ID.Equal(cert.ID) {
+			return item.Reason
+		}
 	}
 	found := false
 	for _, item := range s.Local.Items {
@@ -185,6 +209,11 @@ func RemovalProblem(s *Snapshot, cert deploy.LocalCertificate) string {
 	for _, b := range s.Sites {
 		if strings.EqualFold(b.Store, cert.ID.Store) && (strings.EqualFold(b.BoundHash, cert.ID.Hash) || strings.EqualFold(b.Hash, cert.ID.Hash)) {
 			return "IIS 站点「" + b.Site + "」正在使用此证书，请先更换绑定"
+		}
+	}
+	for _, item := range s.ExternalReferences {
+		if item.ID.Equal(cert.ID) {
+			return item.Reason
 		}
 	}
 	return ""
@@ -207,6 +236,22 @@ func (a *Agent) changeStore(ctx context.Context, r Request) error {
 		return errors.New("此系统不支持本机证书管理")
 	}
 	c, s := a.snapshot()
+	if s.Directory == "" {
+		tx, err := a.beginJournal(ctx)
+		if err != nil {
+			return err
+		}
+		defer tx.close()
+		c, s = a.snapshot()
+		s.Protected, s.Pending = tx.view(c)
+		s.ProtectionError = ""
+		if r.Action == "retain" || r.Action == "release" || r.Action == "batchRetain" {
+			return tx.retain(ctx, m, r)
+		}
+		if r.Action == "batchAdopt" {
+			return a.adopt(ctx, m, c, r.Installed)
+		}
+	}
 	var id deploy.Identity
 	var event string
 	switch r.Action {
@@ -220,22 +265,25 @@ func (a *Agent) changeStore(ctx context.Context, r Request) error {
 			return errors.New("当前账号已变更，请重新选择云端证书")
 		}
 		b := data.bundle
-		info, err := deploy.ParseLocal(a.storeName(), b.Leaf.Raw, b.Key != nil)
-		if err != nil || !info.ID.Equal(p.Info.ID) || data.upgrade != p.Upgrade || data.certKey != p.CertKey || p.Info.HasKey != info.HasKey || !bytes.Equal(p.Info.DER, info.DER) {
+		info, err := deploy.ParseLocal(a.storeName(), b.Leaf.Raw, b.Key != nil || data.enrollment != nil)
+		if err != nil || !info.ID.Equal(p.Info.ID) || data.upgrade != p.Upgrade || data.certKey != p.CertKey || p.Info.HasKey != info.HasKey || !bytes.Equal(p.Info.DER, info.DER) || p.RecordOnly != data.recordOnly || (data.enrollment == nil) != (p.EnrollmentID == "") {
 			return errors.New("导入的证书与预览不一致")
 		}
-		upgrade, err := importState(m.Inspect(ctx), info)
+		upgrade, recordOnly, err := previewState(m.Inspect(ctx), info, data.enrollment != nil)
 		if err != nil {
 			return err
 		}
-		if upgrade != data.upgrade {
+		if upgrade != data.upgrade || recordOnly != data.recordOnly {
 			return errors.New("本机证书库已变化，请重新核对导入内容")
 		}
-		if b.Key != nil && (time.Now().Before(b.Leaf.NotBefore) || !time.Now().Before(b.Leaf.NotAfter)) {
+		if info.HasKey && (time.Now().Before(b.Leaf.NotBefore) || !time.Now().Before(b.Leaf.NotAfter)) {
 			return errors.New("证书已不在有效期内，请重新选择")
 		}
 		if err = ctx.Err(); err != nil {
 			return err
+		}
+		if data.enrollment != nil {
+			return a.installIssued(ctx, c, p.EnrollmentID, data)
 		}
 		if err = m.Add(ctx, b, upgrade); err != nil {
 			return err
@@ -246,14 +294,18 @@ func (a *Agent) changeStore(ctx context.Context, r Request) error {
 		if info.HasKey {
 			event = "导入证书和私钥"
 		}
-	case "remove":
+	case "remove", "batchRemove":
 		if r.Remove == nil {
 			return errors.New("未选择本机证书")
 		}
-		if err := a.inspect(ctx, &s); err != nil {
+		if err := a.inspectInventory(ctx, &s); err != nil {
 			return errors.New("无法核对 IIS 使用情况，未删除证书")
 		}
-		if problem := RemovalProblem(&s, *r.Remove); problem != "" {
+		if r.Action == "batchRemove" {
+			if problem := BatchRemovalProblem(&s, *r.Remove, time.Now()); problem != "" {
+				return errors.New(problem)
+			}
+		} else if problem := RemovalProblem(&s, *r.Remove); problem != "" {
 			return errors.New(problem)
 		}
 		if err := ctx.Err(); err != nil {
@@ -271,5 +323,43 @@ func (a *Agent) changeStore(ctx context.Context, r Request) error {
 	if err := a.commit(c, fmt.Sprintf("本机证书 · %s · %s · %s", event, id.Store, id.Hash)); err != nil {
 		return errStoreRecord
 	}
+	return nil
+}
+
+// retain 在整机锁内复核版本。解除个人保留不会影响跨账号的保留项或待恢复证书。
+func (tx *journalTxn) retain(ctx context.Context, m storeMachine, r Request) error {
+	c := r.Installed
+	if c == nil || !c.Website || len(c.ID.Hash) != 40 || c.ID.Store != "My" && c.ID.Store != "WebHosting" || r.Action != "release" && (!c.HasKey || len(c.DER) == 0) {
+		return errors.New("请重新选择要保留的本机证书")
+	}
+	owner := tx.a.Journal.Owner
+	holds := slices.Clone(tx.retained)
+	index := slices.IndexFunc(holds, func(hold CertificateHold) bool {
+		return hold.Owner == owner && hold.ID.Equal(c.ID)
+	})
+	if r.Action == "release" {
+		if index < 0 {
+			return errors.New("当前账号未保留此版本，请刷新")
+		}
+		holds = slices.Delete(holds, index, index+1)
+	} else {
+		if index >= 0 {
+			return nil
+		}
+		inv := m.Inspect(ctx)
+		if inv.Problem != "" || !slices.ContainsFunc(inv.Items, func(item deploy.LocalCertificate) bool {
+			return item.ID.Equal(c.ID) && item.HasKey && item.Website && bytes.Equal(c.DER, item.DER)
+		}) {
+			return errors.New("此副本或私钥关联已变化，请刷新后再试")
+		}
+		holds = append(holds, CertificateHold{Owner: owner, ID: c.ID})
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := tx.a.Journal.Write(JournalData{Operations: tx.rows, Retained: holds}); err != nil {
+		return errors.Join(errJournal, err)
+	}
+	tx.retained = holds
 	return nil
 }

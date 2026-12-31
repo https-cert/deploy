@@ -67,6 +67,9 @@ func (b *bootService) lease(name string) (io.Closer, error) {
 // load 不能把服务配置丢失当成首次运行，否则界面可能覆盖原有的设备和授权。
 func (b *bootService) load() (agent.Config, error) {
 	cfg, err := b.store.load()
+	if errors.Is(err, errNewerConfig) {
+		return agent.Config{}, err
+	}
 	if err != nil || cfg.ID == "" || cfg.Key == "" {
 		return agent.Config{}, errors.New("无法读取开机部署配置，请检查服务目录及权限")
 	}
@@ -80,6 +83,10 @@ func (s *deploymentService) run(ctx context.Context, handoff <-chan struct{}) er
 		return err
 	}
 	worker := agent.New(Machine{}, cfg, s.boot.store.save, s.version, true)
+	worker.Journal = machineJournal(s.boot.name)
+	worker.Background = true
+	worker.NotifyAudit = s.boot.logAudit
+	worker.PublishStatus = s.boot.publishStatus
 	worker.Handoff = handoff
 	worker.Run(ctx)
 	return nil
@@ -87,6 +94,11 @@ func (s *deploymentService) run(ctx context.Context, handoff <-chan struct{}) er
 
 // Execute 先核实 SYSTEM 能解密配置再报告就绪，启动不等待网络或 IIS 上线。
 func (s *deploymentService) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
+	return s.execute(requests, changes, s.run)
+}
+
+// execute 将 SCM 生命周期与接单循环分离，允许隔离验收在真实服务令牌下仅验证本机交接。
+func (s *deploymentService) execute(requests <-chan svc.ChangeRequest, changes chan<- svc.Status, run runBackground) (bool, uint32) {
 	changes <- svc.Status{State: svc.StartPending, WaitHint: 10000}
 	if _, err := s.boot.load(); err != nil {
 		s.boot.logFailure(1, "无法读取开机部署配置，请以管理员身份打开 ANSSL 并重新检测。")
@@ -95,7 +107,7 @@ func (s *deploymentService) Execute(_ []string, requests <-chan svc.ChangeReques
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- serveBackground(ctx, s.boot.lease, time.Second, s.run) }()
+	go func() { done <- serveBackground(ctx, s.boot.lease, time.Second, run) }()
 	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
 	changes <- running
 	for {

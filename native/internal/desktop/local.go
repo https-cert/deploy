@@ -46,10 +46,19 @@ func (a *app) localCertificates() {
 	results := ui.NewMemoFunc(func() []localRow {
 		return localResults(index.Get(), a.localQuery.Get(), a.localFilter.Get(), time.Now())
 	}, nil)
+	filters := []string{allLocal, localRecorded, localManual, filter, expiring, localExpired}
+	if !files && !a.state.Peek().ReadOnly {
+		filters = append(filters, localAdopted, localRetained, localReplaced, localUnused)
+	}
 	ui.Row().Style(row).Children(func() {
 		searchField(a.localQuery, "搜索本机证书", searchHint)
-		ui.Select(a.localFilter, []string{allLocal, localRecorded, localManual, filter, expiring, localExpired}).Label("本机筛选").Style(field, s.Width(146))
+		ui.Select(a.localFilter, filters).Label("本机筛选").Style(field, s.Width(146))
 		ui.Show(func() bool { return a.state.Get().ReadOnly }, a.adminButton, func() {
+			if !files {
+				ui.Button("批量管理").Style(control).Disabled(func() bool { return a.busy.Get() || len(results.Get()) == 0 }).OnClick(func() {
+					a.batch.Set(&batchSelection{rows: results.Peek()})
+				})
+			}
 			ui.PrimaryButton("导入证书").Style(control).Disabled(func() bool { return a.busy.Get() || a.imports.running.Get() }).OnClick(func() { a.openImporter(false) })
 		})
 	})
@@ -104,6 +113,12 @@ func (a *app) localCertificates() {
 		ui.Text(func() string {
 			return fmt.Sprintf("显示 %d / %d 张  ·  %s", len(results.Get()), len(index.Get()), iisState(a.state.Get()))
 		}).Style(caption, stretch, single).TooltipTruncated()
+		ui.Show(func() bool { return !a.state.Get().ReadOnly }, func() {
+			ui.Button("证书申请").Style(control).Tooltip("生成 CSR、重新导出或安装签发结果").Disabled(func() bool { return a.busy.Get() || a.imports.running.Get() }).OnClick(func() {
+				a.imports.clear()
+				a.csrOpen.Set(true)
+			})
+		})
 		toolButton("系统证书库", externalIcon, control, func() { a.openConsole(false) }).Tooltip("打开 Windows 本地计算机证书管理器")
 		ui.Dynamic(func() {
 			snap := a.state.Get()
@@ -134,6 +149,8 @@ func (a *app) localCertificateRow(item localRow) {
 				sub := c.Issuer
 				if item.receipt.CertKey != "" {
 					sub += "  ·  本程序部署"
+				} else if item.receipt.Adopted {
+					sub += "  ·  第三方纳管"
 				} else if item.receipt.Manual() {
 					sub += "  ·  手动导入"
 				}
@@ -177,6 +194,8 @@ func (a *app) localCertificateDetails(item *localRow, panel ui.Element) {
 		source := "无本程序部署记录，来源未核实"
 		if item.receipt.CertKey != "" {
 			source = "本程序部署 · " + item.receipt.At.Local().Format(time.DateTime)
+		} else if item.receipt.Adopted {
+			source = "第三方纳管 · " + item.receipt.At.Local().Format(time.DateTime)
 		} else if item.receipt.Manual() {
 			source = "手动导入 · " + item.receipt.At.Local().Format(time.DateTime)
 		}
@@ -211,6 +230,18 @@ func (a *app) localCertificateDetails(item *localRow, panel ui.Element) {
 			}
 		}
 		fieldGroup(dialogField{"IIS 绑定", usage}, dialogField{"覆盖名称", cmp.Or(strings.Join(c.Names, "、"), c.Name)})
+		if item.replaced {
+			ui.Text("部署记录和当前绑定均显示该版本已被替换。").Style(muted)
+		}
+		if item.unused {
+			ui.Text("本次未发现 IIS、HTTP.sys、FTP 引用或版本保护。").Style(muted)
+		}
+		if !snap.ReadOnly && c.Website {
+			a.retentionRow(snap, c, dismiss)
+			if c.HasKey {
+				a.installedTargets(snap, c, dismiss)
+			}
+		}
 		if blocked != "" {
 			ui.Text(blocked).Style(muted, s.TextColor(amber), s.Width(s.Fill))
 		} else {

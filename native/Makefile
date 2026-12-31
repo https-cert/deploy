@@ -12,7 +12,7 @@ SIGNED ?= 0
 # MyGo 会在模块根目录短暂生成 Windows 图标资源，避免并行 vet 打开已经移除的 syso。
 .NOTPARALLEL:
 
-.PHONY: build build-mac build-windows build-linux test race vet verify package
+.PHONY: build build-mac build-windows build-linux test race vet verify package acceptance
 
 # 日常交叉编译无需 NSIS 或 macOS 的磁盘映像工具。
 build:
@@ -86,3 +86,29 @@ package:
 		echo "已核对 $$arch 的应用版本、磁盘映像、便携包及归档内容"; \
 	done; \
 	echo "发布资产已生成于 $$dest"
+
+# 用同一次打包的两套 Windows 文件和专用测试程序组装验收目录，测试程序只随验收包分发。
+acceptance: SHELL := /bin/bash
+acceptance: DIST := $(if $(DIST),$(DIST),$(OUT)/dist)
+acceptance: package
+	@set -euo pipefail; \
+	unset MYGO_UPDATER_PRIVATE_KEY; \
+	version=$$(go run ./cmd/dist -version); \
+	dest=$$(mktemp -d "$(OUT)/windows-acceptance.XXXXXXXX"); \
+	artifact_digest() { shasum -a 256 -- "$$1" | awk '{print $$1}'; }; \
+	for arch in amd64 arm64; do \
+		win_arch=$$arch; \
+		if [[ "$$arch" == amd64 ]]; then win_arch=x64; fi; \
+		cp "$(DIST)/anssl-native-setup-$$version-$$arch.exe" "$(DIST)/ANSSL-$$version-windows-$$win_arch.zip" "$$dest/"; \
+		GOOS=windows GOARCH=$$arch CGO_ENABLED=0 go test -c -o "$$dest/ANSSL-test-$$arch.exe" ./internal/platform; \
+		GOOS=windows GOARCH=$$arch CGO_ENABLED=0 go test -c -o "$$dest/ANSSL-desktop-test-$$arch.exe" ./internal/desktop; \
+		portable=$$(artifact_digest "$$dest/ANSSL-$$version-windows-$$win_arch.zip"); \
+		desktop=$$(artifact_digest "$$dest/ANSSL-desktop-test-$$arch.exe"); \
+		platform=$$(artifact_digest "$$dest/ANSSL-test-$$arch.exe"); \
+		GOOS=windows GOARCH=$$arch CGO_ENABLED=0 go build -trimpath \
+			-ldflags "-s -w -X main.version=$$version -X main.portableSHA=$$portable -X main.desktopSHA=$$desktop -X main.platformSHA=$$platform" \
+			-o "$$dest/Check-Desktop-$$arch.exe" ./cmd/desktopcheck; \
+	done; \
+	cp scripts/Invoke-WindowsAcceptance.ps1 WINDOWS_OPERATIONS.md "$$dest/"; \
+	(cd "$$dest" && shasum -a 256 -- *.exe *.zip *.ps1 *.md > SHA256SUMS && shasum -a 256 -c SHA256SUMS); \
+	echo "Windows 验收目录 $$dest"

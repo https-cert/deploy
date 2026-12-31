@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"unsafe"
 
+	"github.com/https-cert/deploy/native/internal/agent"
 	"github.com/https-cert/deploy/native/internal/deploy"
 	"golang.org/x/sys/windows"
 )
@@ -86,16 +87,41 @@ func systemFile(path string) bool {
 	return err == nil && stat.Mode().IsRegular()
 }
 
+// iisComponents 同时核对 Web 服务与文件，保留组件缺失、未安装和无法确认三种状态。
+func iisComponents() (deploy.LocalInventory, error) {
+	var info deploy.LocalInventory
+	system, err := windows.GetSystemDirectory()
+	if err != nil {
+		return info, err
+	}
+	dir := filepath.Join(system, "inetsrv")
+	info.Manager = systemFile(filepath.Join(dir, "InetMgr.exe"))
+	info.IIS, err = installedService("W3SVC")
+	if err != nil {
+		return info, err
+	}
+	for _, file := range []string{"w3wp.exe", "Microsoft.Web.Administration.dll"} {
+		stat, err := os.Stat(filepath.Join(dir, file))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !stat.Mode().IsRegular() {
+			return info, errors.New("无法确认 IIS 组件状态")
+		}
+		if file == "w3wp.exe" {
+			info.IIS = true
+		} else {
+			info.Administration = true
+		}
+	}
+	return info, nil
+}
+
 // Inspect 仅在本地显示公开清单。一个库缺失时保留另一个库的结果，不影响云端证书操作。
 func (Machine) Inspect(ctx context.Context) deploy.LocalInventory {
-	var info deploy.LocalInventory
+	info, err := iisComponents()
 	var notes []string
-	if system, err := windows.GetSystemDirectory(); err == nil {
-		dir := filepath.Join(system, "inetsrv")
-		info.IIS = systemFile(filepath.Join(dir, "w3wp.exe"))
-		info.Administration = systemFile(filepath.Join(dir, "Microsoft.Web.Administration.dll"))
-		info.Manager = systemFile(filepath.Join(dir, "InetMgr.exe"))
-	} else {
+	if err != nil {
 		notes = append(notes, "无法检测 IIS 组件")
 	}
 	for _, name := range []string{"My", "WebHosting"} {
@@ -105,6 +131,19 @@ func (Machine) Inspect(ctx context.Context) deploy.LocalInventory {
 	}
 	info.Problem = strings.Join(notes, "。")
 	return info
+}
+
+// Environment 以实际进程令牌检查 PowerShell、证书库和 IIS 读权限，不调用任何写入动作。
+func (m Machine) Environment(ctx context.Context) agent.Environment {
+	info := m.Inspect(ctx)
+	sample := agent.Environment{Build: windows.RtlGetVersion().BuildNumber, Store: info.Problem == "", IIS: info.IIS, Management: info.Administration}
+	var ready bool
+	sample.PowerShell = invoke(ctx, "probe", deploy.Binding{}, "", &ready) == nil && ready
+	if sample.PowerShell && info.Administration && windows.GetCurrentProcessToken().IsElevated() {
+		_, err := m.List(ctx)
+		sample.BindingRead = err == nil
+	}
+	return sample
 }
 
 // OpenConsole 只在用户点击时打开系统管理器，不接收任意命令、站点名、证书内容或参数。

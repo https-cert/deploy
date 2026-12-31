@@ -50,6 +50,10 @@ func (a *app) sidebar() {
 		a.navItem(targetsPage, serverIcon, compact)
 		a.navItem(rulesPage, autoIcon, compact)
 		a.navItem(localPage, monitorIcon, compact)
+		ui.Show(func() bool {
+			snap := a.state.Get()
+			return snap.Directory == "" && !snap.ReadOnly
+		}, func() { a.navItem(auditPage, shieldIcon, compact) })
 		a.navItem(eventsPage, historyIcon, compact)
 		a.navItem(convertPage, convertIcon, compact)
 		ui.Box().Style(s.Grow(1))
@@ -92,9 +96,11 @@ func (a *app) sidebarStatus(compact *ui.Signal[bool]) {
 			switch {
 			case snap.StartupProblem != "" || snap.StartupRecovery:
 				text, color, icon = "开机部署异常", amber, alertIcon
+			case snap.DeviceDisabled:
+				text, color, icon = "云端已停用设备", amber, alertIcon
 			case snap.StartupEnabled && snap.ReadOnly:
 				text, color, icon = "已启用开机部署", accent, serverIcon
-			case snap.Online:
+			case channelOnline(snap):
 				text, color, icon = "云端在线", positive, checkIcon
 			case snap.Directory != "" && snap.ID != "":
 				text, color, icon = "云端未连接", amber, alertIcon

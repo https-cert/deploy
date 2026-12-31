@@ -60,6 +60,34 @@ func TestStartupSettings(t *testing.T) {
 	}
 }
 
+// TestDeviceChannelStatus 在任务通道仍在线时切换设备开关，不能把联网误报为可接单。
+func TestDeviceChannelStatus(t *testing.T) {
+	a := fixtureApp()
+	a.page.Set(settingsPage)
+	s := *a.state.Peek()
+	s.Runtime = agent.RuntimeStatus{Owner: "管理员窗口", Connected: true, DeviceKnown: true, DeviceDisabled: true, LastContact: time.Now()}
+	s.DeviceDisabled = true
+	a.state.Set(&s)
+	tt := ui.NewTester(a.view, 1080, 730)
+	defer tt.Close()
+	if !hasControl(tt, "云端已停用设备") || hasControl(tt, "已连接，可以接收云端消息。") || hasControl(tt, "立即重连") {
+		t.Fatal("云端停用时显示可接单或要求重连")
+	}
+	captureView(t, tt, "device-disabled")
+	enabled := s
+	enabled.Runtime.DeviceDisabled, enabled.DeviceDisabled = false, false
+	a.state.Set(&enabled)
+	if hasControl(tt, "云端已停用设备") || !hasControl(tt, "云端在线") {
+		t.Fatal("云端重新启用后仍显示停用")
+	}
+	offline := enabled
+	offline.Runtime.Connected = false
+	a.state.Set(&offline)
+	if !hasControl(tt, "立即重连") || hasControl(tt, "云端在线") {
+		t.Fatal("最后一次通信过期后仍显示在线")
+	}
+}
+
 // TestStartupViewer 登录后普通窗口只提示管理员接管，不能修改后台凭据或创建第二个设备。
 func TestStartupViewer(t *testing.T) {
 	a := newApp()
@@ -164,4 +192,33 @@ func TestServiceRepairView(t *testing.T) {
 		t.Fatal("服务修复后状态不正确")
 	}
 	captureView(t, tt, "service-updated")
+}
+
+// TestDiagnosticPreview 在最小窗口中检查预览、取消与显式导出，避免无账号时隐藏诊断入口。
+func TestDiagnosticPreview(t *testing.T) {
+	a := newApp()
+	preview := &agent.DiagnosticReport{}
+	a.diagnose = func() { a.report.Set(preview) }
+	saved := 0
+	a.saveReport = func(got *agent.DiagnosticReport) {
+		if got != preview {
+			t.Fatal("导出对象与预览不一致")
+		}
+		saved++
+	}
+	tt := ui.NewTester(a.view, 900, 580)
+	defer tt.Close()
+	click(t, tt, "检查环境")
+	if !a.modalOpen() || !hasControl(tt, "保存诊断包") {
+		t.Fatal("未打开诊断预览")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if a.modalOpen() || saved != 0 {
+		t.Fatal("取消时仍保存报告")
+	}
+	click(t, tt, "检查环境")
+	click(t, tt, "保存诊断包")
+	if saved != 1 {
+		t.Fatal("导出次数不正确")
+	}
 }

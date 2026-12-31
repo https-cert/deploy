@@ -40,34 +40,88 @@ func WithKey(mode string) bool {
 	return mode == ToPFX || mode == CloudPFX || mode == ImportPFX || mode == ImportPair
 }
 
-// readCloud 核对选择时的标识、有效期及下载的叶证书，避免列表打开期间续签后误取其他版本。
-func (j Job) readCloud(ctx context.Context, api CloudReader) (material, error) {
-	var empty material
-	pick := j.Cloud
-	if api == nil || !openapi.ValidKey(pick.Key) || pick.Domain == "" || j.Source != "" || j.Key != "" || j.PublicDER != nil {
-		return empty, errors.New("请连接 ANSSL 并选择一张有效的云端证书")
+// confirmedCloud 在获取私钥之前复查公开版本。无界面命令只有证书标识时，以这次详情为准。
+func confirmedCloud(ctx context.Context, pick openapi.Certificate, api CloudReader) (openapi.Certificate, openapi.Material, error) {
+	var empty openapi.Material
+	if api == nil || !openapi.ValidKey(pick.Key) || pick.Status != "" && pick.Status != "normal" {
+		return pick, empty, errors.New("请选择有效的云端证书")
 	}
 	info, err := api.Detail(ctx, pick.Key)
 	if err != nil {
-		return empty, err
+		return pick, empty, err
 	}
-	if info.Key != pick.Key || info.Status != "normal" || info.NotAfter != pick.NotAfter || info.NotBefore != pick.NotBefore || info.Algorithm != pick.Algorithm {
-		return empty, errors.New("云端证书状态或版本有变化，请刷新后重新选择")
+	if info.Key != pick.Key || info.Status != "normal" || !sameSelection(pick, info) {
+		return pick, empty, errors.New("云端证书状态或版本有变化，请刷新后重新选择")
 	}
 	raw, err := api.Download(ctx, pick.Key)
 	if err != nil {
-		return empty, err
+		return pick, empty, err
 	}
-	if !strings.EqualFold(raw.Domain, pick.Domain) {
-		return empty, errors.New("下载的证书域名与所选记录不一致")
+	// 部分后端仅在列表和下载结果中提供主域名。
+	domain := deploy.CertificateName(raw.Domain)
+	if domain == "" || pick.Domain != "" && domain != deploy.CertificateName(pick.Domain) || info.Domain != "" && domain != deploy.CertificateName(info.Domain) {
+		return pick, empty, errors.New("下载的证书域名与所选记录不一致")
+	}
+	info.Domain = domain
+	return info, raw, nil
+}
+
+// sameSelection 有公开摘要时要求逐项吻合。兼容只返回有效期和算法的旧后端。
+func sameSelection(pick, info openapi.Certificate) bool {
+	if pick.Domain != "" && info.Domain != "" && deploy.CertificateName(pick.Domain) != deploy.CertificateName(info.Domain) {
+		return false
+	}
+	if pick.Domain != "" && (info.NotAfter != pick.NotAfter || info.NotBefore != pick.NotBefore || info.Algorithm != pick.Algorithm) {
+		return false
+	}
+	return (pick.Version.Chain == "" || strings.EqualFold(pick.Version.Chain, info.Version.Chain)) &&
+		(pick.Version.Leaf == "" || strings.EqualFold(pick.Version.Leaf, info.Version.Leaf)) &&
+		(pick.Version.Presented == "" || strings.EqualFold(pick.Version.Presented, info.Version.Presented))
+}
+
+// PrepareDeployment 复用云端任务的完整链校验，保留指定的中间证书路径以供 IIS 握手核对。
+func PrepareDeployment(ctx context.Context, pick openapi.Certificate, api CloudReader, roots *x509.CertPool) (*deploy.Bundle, error) {
+	info, raw, err := confirmedCloud(ctx, pick, api)
+	if err != nil {
+		return nil, err
+	}
+	bundle, err := deploy.ParseVersion(raw, info.Version, "", roots)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkCloudLeaf(bundle.Leaf, info); err != nil {
+		return nil, err
+	}
+	return bundle, nil
+}
+
+// checkCloudLeaf 以实际证书核对下载时可能变化的版本和域名，不信任下载响应的展示字段。
+func checkCloudLeaf(leaf *x509.Certificate, info openapi.Certificate) error {
+	if leaf.IsCA || !coversDomain(leaf, info.Domain) || !sameTime(leaf.NotAfter, info.NotAfter) || !sameTime(leaf.NotBefore, info.NotBefore) {
+		return errors.New("下载的证书与所选域名或有效期不一致，请刷新后重试")
+	}
+	return nil
+}
+
+// readCloud 核对选择时的标识、有效期及下载的叶证书，避免列表打开期间续签后误取其他版本。
+func (j Job) readCloud(ctx context.Context, api CloudReader) (material, error) {
+	var empty material
+	if j.Cloud.Domain == "" || j.Source != "" || j.Key != "" || j.PublicDER != nil {
+		return empty, errors.New("请连接 ANSSL 并选择一张有效的云端证书")
+	}
+	info, raw, err := confirmedCloud(ctx, j.Cloud, api)
+	if err != nil {
+		return empty, err
 	}
 	chain, err := certificates([]byte(raw.FullChain))
 	if err != nil {
 		return empty, err
 	}
-	leaf := chain[0]
-	if leaf.IsCA || !coversDomain(leaf, pick.Domain) || !sameTime(leaf.NotAfter, pick.NotAfter) || !sameTime(leaf.NotBefore, pick.NotBefore) {
-		return empty, errors.New("下载的证书与所选域名或有效期不一致，请刷新后重试")
+	if err := checkCloudLeaf(chain[0], info); err != nil {
+		return empty, err
+	}
+	if err := deploy.CheckVersion(chain, info.Version); err != nil {
+		return empty, err
 	}
 	m := material{chain: chain}
 	if WithKey(j.Mode) {
@@ -83,7 +137,11 @@ func (j Job) readCloud(ctx context.Context, api CloudReader) (material, error) {
 
 // coversDomain 主域名可以是通配符，通配符本身需在 SAN 中原样出现。
 func coversDomain(leaf *x509.Certificate, domain string) bool {
-	if strings.Contains(domain, "*") {
+	domain = deploy.CertificateName(domain)
+	if domain == "" {
+		return false
+	}
+	if strings.HasPrefix(domain, "*.") {
 		return slices.ContainsFunc(leaf.DNSNames, func(name string) bool { return strings.EqualFold(name, domain) })
 	}
 	return leaf.VerifyHostname(domain) == nil
@@ -179,7 +237,7 @@ func Prepare(ctx context.Context, j Job, api CloudReader, roots *x509.CertPool) 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if j.PublicDER != nil || j.Output != "" {
+	if j.PublicDER != nil || j.Output != "" || j.EnrollmentID != "" {
 		return nil, errors.New("导入和另存为操作需要分别确认")
 	}
 	m, err := j.read(ctx, api)
